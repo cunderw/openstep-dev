@@ -47,7 +47,101 @@ This repository and its parts contain no OPENSTEP software and no Claude Code.
 
 `bootstrap.sh` checks these programs.
 
-## Setup order
+## Provision a guest (one command)
+
+`provision` turns a fresh guest into the reference setup: packages, shell setup, SSH, clipboard sync and Claude Code.
+
+### Prerequisites
+
+1. Install OPENSTEP 4.2 from your own media. Follow `openstep-qemu-env/docs/INSTALL.md` to the end.
+   The guest must have Developer Tools, the virtio guest agent and the network.
+2. Run `./bootstrap.sh` on the Mac. It checks the Mac programs.
+3. Start the guest. `openstep-qemu-env/guest 'date'` must give an answer.
+4. Have an SSH key pair on the Mac (for example `~/.ssh/id_rsa.pub`). `provision` copies only the public key.
+5. Get the package tarballs (see "Packages" below).
+
+### The command
+
+```sh
+./provision --release TAG               # packages from a GitHub release of this repository
+./provision --packages DIR              # packages from a local directory
+```
+
+Other options:
+
+| Option | Function |
+|---|---|
+| `--guest PATH` | The guest control script. Default: `openstep-qemu-env/guest`. |
+| `--vm NAME` | Use the build VM `NAME` of that guest script. |
+| `--user NAME` | The desktop user. Default: `me`. |
+| `--pubkey FILE` | The public key for SSH login. Default: `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub` or `id_rsa.pub`. |
+| `--only S1,S2`, `--skip S1,S2` | Run only these steps, or skip them. |
+| `--force S1,S2` | Run these steps also when they look done (`claude`, `clipsync`, `pkgtree`). |
+| `--clipsync-live` | In a build VM, use the real clipsync token (see the `clipsync` step). |
+| `--list` | List the steps. |
+
+A full run takes about 30 to 60 minutes. Most of the time is the `claude` step.
+Each step checks the guest first. It does nothing when its work is already done. You can run `provision` again at any time.
+
+### Steps
+
+| Step | Function |
+|---|---|
+| `check` | Checks that the guest agent answers. Sets the guest clock from the Mac. Checks the user, `/bin/cc` and the free disk space (300 MB). |
+| `packages` | Checks `SHA256SUMS`. Installs each package that is missing or has a different version. It installs `tar` first. It removes the files of an old version first. It runs a `post-install` script if the package has one. |
+| `pkgtree` | Copies the openstep-pkg recipes (the submodule commit) to `/usr/local/openstep-pkg`. |
+| `dotfiles` | Runs openstep-dotfiles `install.sh` as root for the user: `.bashrc`, `.bash_profile`, `.inputrc`, the cron job runner, the termcap entries and bash-completion. Adds `/usr/local/bin/bash` to `/etc/shells` and makes it the login shell of the user. |
+| `tools` | Installs `uname` and `neofetch` from openstep-dotfiles in `/usr/local/bin`. |
+| `sshd` | Runs openstep-dotfiles `sshd/setup.sh` with your public key. Starts sshd. |
+| `clipsync` | Builds `clipsyncd` on the Mac if necessary. Runs openstep-clipsync `install-guest.sh install`. |
+| `claude` | Gets `cli.js` from npm, the dependencies and the guest headers. Bundles `claude.mjs` on the Mac. Builds `nxnode` (compile on the Mac, link in the guest). Compiles `claude.qbc` in the guest. Installs the runtime in `/usr/local/lib/claude`, the launcher `/usr/local/bin/claude`, `rg`, `which` and `sha256sum`. Puts a random seed in `~/.nxnode-seed`. Backs up an old `nxnode` and `claude.qbc`. |
+| `modes` | Root has umask 077. Sets mode 755 on `/usr/local/var` and the package database, makes installed package files world-readable, and sets the home directory to 755 (sshd needs it). It does not change `/usr/local/etc`, because it holds the SSH host keys and tokens. |
+| `selfcheck` | Prints PASS or FAIL for each item: bash, colour `ls`, the sshd process, an SSH login from the Mac, `claude --version` as the user, `uname -a`, `neofetch`, clipsync and the modes. The exit code is 1 if one item fails. |
+
+`provision` never copies a private key or a Claude login into the guest. It never runs `claude` as root.
+After `provision`, log in to Claude Code in the guest as the user: `ssh -p 2223 me@127.0.0.1`, then `claude`.
+
+In a build VM (`--vm`), the `clipsync` step uses a throwaway token. `clipsyncd` on the Mac keeps one guest connection.
+A build VM with the real token takes the connection from your main VM. With the throwaway token, `clipsyncd` refuses the build VM.
+
+### Packages
+
+The packages are binary tarballs of [openstep-pkg](https://github.com/cunderw/openstep-pkg) packages, built in an OPENSTEP 4.2 guest.
+Each tarball holds the files that `pkg install` recorded in `/usr/local/var/pkg/db/installed/NAME/manifest`, and that database entry.
+
+- **From a release:** `./provision --release TAG` downloads `PACKAGES`, `SHA256SUMS` and the tarballs from
+  `https://github.com/cunderw/openstep-dev/releases/download/TAG/` into `.cache/release-TAG/`.
+  Set `OPENSTEP_RELEASE_URL` for a different download location.
+- **From a local directory:** `./provision --packages DIR`. The directory needs `PACKAGES`, `SHA256SUMS` and the tarballs.
+- **Make the tarballs yourself:** build the packages with openstep-pkg in a guest. Then run, on the Mac:
+  ```sh
+  tools/pack-packages.sh --guest openstep-qemu-env/guest -o /path/outside/the/repo
+  ```
+  The script changes nothing in the guest. It writes `NAME-VERSION-openstep42-i386.tar.gz`, `PACKAGES` and `SHA256SUMS`.
+  It stops when a path is under `/me` or `/usr/local/lib/claude`, or looks like a credential.
+  It packs a file that changed after its install (for example `sshd_config`) from its `FILE.orig-*` copy, and stops if there is none.
+  It leaves out `info/dir`. Several packages install this index file.
+
+Do not commit tarballs to this repository. They go into a GitHub release.
+
+### End-to-end test
+
+Do this test in a build VM, not in your main VM.
+
+1. Make a read-only base image from a stopped disk that has completed INSTALL.md and has no other changes.
+   Use an APFS clone: `cp -c openstep42.img base.img && chmod a-w base.img`.
+2. Create and start a build VM on it: `OPENSTEP_BASE=$PWD/base.img vm/new e2e && vm/start e2e && vm/wait e2e` (in `openstep-qemu-env`).
+3. Clone this repository fresh, with `--recursive`, and run `./bootstrap.sh`.
+4. Run `./provision --vm e2e --release TAG` (or `--packages DIR`) from the fresh clone.
+5. The self-check must show PASS for every item.
+6. Also check by hand: `ssh -p PORT me@127.0.0.1` (PORT is 2200 + 10 × the VM index), `ls` shows colours, `claude` opens the REPL.
+   Do not log in to Claude in a test VM with your own account.
+7. Run `provision` again. Each step must report that its work is done, and the self-check must pass again.
+8. Stop the VM: `vm/stop e2e`.
+
+## Setup order (by hand)
+
+`provision` does steps 2 to 5 for you.
 
 1. **openstep-qemu-env and the VM.** Supply the disk image, QEMU and the drivers. Start the VM with
    `openstep-qemu-env/run-patched.sh`. Install the drivers and the guest agent. See the openstep-qemu-env README.

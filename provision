@@ -1,0 +1,464 @@
+#!/bin/bash
+# provision: turn a fresh OPENSTEP 4.2 guest into the reference setup. Run it on the Mac.
+#
+#   ./provision --packages DIR       packages from a local directory (tools/pack-packages.sh output)
+#   ./provision --release TAG        packages from a GitHub release of openstep-dev
+#
+# Options:
+#   --guest PATH     guest control script (default: openstep-qemu-env/guest in this repository)
+#   --vm NAME        use build VM NAME of that guest script (the same as OPENSTEP_VM=NAME)
+#   --user NAME      the desktop user (default: me)
+#   --pubkey FILE    public key for SSH login (default: ~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub)
+#   --only S1,S2     run only these steps
+#   --skip S1,S2     skip these steps
+#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree)
+#   --clipsync-live  in a build VM, use the real clipsync token (see README)
+#   --list           list the steps and stop
+#
+# Steps, in order: check packages pkgtree dotfiles tools sshd clipsync claude modes selfcheck.
+# Each step checks the guest first and does nothing when its work is already done.
+# The script never copies a private key or a Claude credential into the guest,
+# and it never runs claude as root.
+set -u
+top="$(cd "$(dirname "$0")" && pwd)"
+STEPS="check packages pkgtree dotfiles tools sshd clipsync claude modes selfcheck"
+GUEST="$top/openstep-qemu-env/guest"
+USERNAME=me
+PKGDIR= RELEASE= PUBKEY= ONLY= SKIP= FORCE= CLIPLIVE=no
+RELEASE_URL="${OPENSTEP_RELEASE_URL:-https://github.com/cunderw/openstep-dev/releases/download}"
+
+usage() { sed -n '2,23p' "$0"; }
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --guest) GUEST=$2; shift 2 ;;
+    --vm) export OPENSTEP_VM=$2; shift 2 ;;
+    --user) USERNAME=$2; shift 2 ;;
+    --packages) PKGDIR=$2; shift 2 ;;
+    --release) RELEASE=$2; shift 2 ;;
+    --pubkey) PUBKEY=$2; shift 2 ;;
+    --only) ONLY=",$2,"; shift 2 ;;
+    --skip) SKIP=",$2,"; shift 2 ;;
+    --force) FORCE=",$2,"; shift 2 ;;
+    --clipsync-live) CLIPLIVE=yes; shift ;;
+    --list) echo "$STEPS"; exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "provision: unknown argument $1" >&2; usage >&2; exit 64 ;;
+  esac
+done
+for s in ${ONLY//,/ } ${SKIP//,/ } ${FORCE//,/ }; do
+  case " $STEPS " in *" $s "*) ;; *) echo "provision: unknown step $s" >&2; exit 64 ;; esac
+done
+[ -x "$GUEST" ] || { echo "provision: no guest control script $GUEST (use --guest)" >&2; exit 1; }
+GUEST="$(cd "$(dirname "$GUEST")" && pwd)/$(basename "$GUEST")"
+export NXGUEST="$GUEST"
+case "$USERNAME" in *[!a-z0-9_]*|"") echo "provision: bad user name" >&2; exit 64 ;; esac
+
+. "$top/tools/guestlib.sh"
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/provision.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT
+GWORK=/private/tmp/osprov
+CACHE="$top/.cache"
+DB=/usr/local/var/pkg/db/installed
+HOMEDIR=
+TARGET="${OPENSTEP_VM:+build VM $OPENSTEP_VM}"; TARGET="${TARGET:-main VM}"
+
+want() {
+  [ -n "$ONLY" ] && case "$ONLY" in *",$1,"*) ;; *) return 1 ;; esac
+  case "$SKIP" in *",$1,"*) return 1 ;; esac
+  return 0
+}
+forced() { case "$FORCE" in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
+say() { echo "provision: $*"; }
+die() { echo "provision: $*" >&2; exit 1; }
+gtar() { # gtar DIR NAME OUT: write a GNU-format tar of DIR/NAME (owner root) that the OPENSTEP tar reads.
+  ( cd "$1" && COPYFILE_DISABLE=1 tar --format gnutar --uid 0 --gid 0 --uname root --gname wheel -cf "$3" "$2" )
+}
+gitexport() { # gitexport REPO DEST: the committed tree of a submodule, files 644 and 755.
+  rm -rf "$2"; mkdir -p "$2" && git -C "$1" -c tar.umask=022 archive --format=tar HEAD | tar -xf - -C "$2"
+}
+ensure_gwork() {
+  out=$(g "[ -d $GWORK ] || mkdir $GWORK; chmod 700 $GWORK; ls -d $GWORK && echo GWORK-OK")
+  need GWORK-OK "$out" || die "cannot make $GWORK in the guest: $out"
+}
+
+# ---------------------------------------------------------------- check
+step_check() {
+  out=$(g "echo AGENT-OK")
+  need AGENT-OK "$out" || die "the guest agent does not answer ($TARGET): $out"
+  ensure_gwork
+  g "date $(date +%y%m%d%H%M.%S)" >/dev/null
+  out=$(g "cat /usr/lib/NextStep/software_version 2>/dev/null | head -1; echo HOME=\`niutil -readprop . /users/$USERNAME home\`; [ -x /bin/cc ] && echo CC-OK; df / | tail -1; date")
+  echo "$out" | sed 's/^/  guest: /'
+  HOMEDIR=$(echo "$out" | sed -n 's/^HOME=//p')
+  [ -n "$HOMEDIR" ] || die "no NetInfo user $USERNAME in the guest"
+  need CC-OK "$out" || die "the guest has no /bin/cc; install Developer Tools first (openstep-qemu-env/docs/INSTALL.md)"
+  avail=$(echo "$out" | awk '$NF == "/" {print $(NF-2)}')
+  [ -n "$avail" ] && [ "$avail" -lt 300000 ] && die "the guest has only ${avail} KB free on /; provision needs about 300 MB"
+  say "check: $TARGET answers, user $USERNAME has home $HOMEDIR"
+}
+
+home_dir() {
+  [ -n "$HOMEDIR" ] && return 0
+  HOMEDIR=$(g "niutil -readprop . /users/$USERNAME home" | head -1)
+  case "$HOMEDIR" in /*) ;; *) die "no NetInfo user $USERNAME in the guest" ;; esac
+}
+
+# ---------------------------------------------------------------- packages
+fetch_release() {
+  d="$CACHE/release-$RELEASE"; mkdir -p "$d" || exit 1
+  for f in SHA256SUMS PACKAGES; do
+    curl -fsSL -o "$d/$f.tmp" "$RELEASE_URL/$RELEASE/$f" && mv -f "$d/$f.tmp" "$d/$f" ||
+      die "cannot download $f of release $RELEASE from $RELEASE_URL"
+  done
+  while read -r n v f; do
+    [ -f "$d/$f" ] && (cd "$d" && grep " $f\$" SHA256SUMS | shasum -a 256 -c - >/dev/null 2>&1) && continue
+    say "download $f"
+    curl -fsSL -o "$d/$f.tmp" "$RELEASE_URL/$RELEASE/$f" && mv -f "$d/$f.tmp" "$d/$f" || die "cannot download $f"
+  done < "$d/PACKAGES"
+  PKGDIR=$d
+}
+
+step_packages() {
+  if [ -n "$RELEASE" ]; then fetch_release; fi
+  [ -n "$PKGDIR" ] || die "packages: give --packages DIR or --release TAG (or --skip packages)"
+  PKGDIR="$(cd "$PKGDIR" && pwd)" || exit 1
+  [ -f "$PKGDIR/PACKAGES" ] && [ -f "$PKGDIR/SHA256SUMS" ] || die "packages: $PKGDIR has no PACKAGES or SHA256SUMS"
+  (cd "$PKGDIR" && shasum -a 256 -c SHA256SUMS >/dev/null) || die "packages: checksum mismatch in $PKGDIR (shasum -a 256 -c SHA256SUMS)"
+  ensure_gwork
+  installed=$(g "[ -d $DB ] && cd $DB && for p in *; do [ -f \$p/version ] && echo PKG \$p \`cat \$p/version\`; done; echo LIST-OK")
+  need LIST-OK "$installed" || die "packages: cannot read $DB: $installed"
+  # The tar package goes first: the stock gnutar 1.12 truncates names that fill the 100-byte name field.
+  { grep '^tar ' "$PKGDIR/PACKAGES"; grep -v '^tar ' "$PKGDIR/PACKAGES"; } >| "$WORK/order"
+  n_done=0 n_new=0
+  while read -r name ver file; do
+    have=$(echo "$installed" | awk -v p="$name" '$1 == "PKG" && $2 == p {print $3}')
+    if [ "$have" = "$ver" ]; then n_done=$((n_done + 1)); continue; fi
+    say "packages: install $name $ver${have:+ (replaces $have)}"
+    gput "$PKGDIR/$file" "$GWORK/pkg.tar.gz" || die "packages: copy of $file failed"
+    GUEST_TIMEOUT=1800 gscript pkg >| "$WORK/pkg.out" <<SH
+umask 022
+T=/usr/bin/gnutar; [ -x /usr/local/bin/gnutar ] && T=/usr/local/bin/gnutar
+if [ -n "$have" ] && [ -f $DB/$name/manifest ]; then
+  # Remove the files of the old version first, as "pkg remove" does.
+  sort -r $DB/$name/manifest | while read f; do [ -d "\$f" ] || rm -f "\$f"; done
+  rm -rf $DB/$name
+fi
+cd / || exit 1
+/usr/bin/gzip -dc $GWORK/pkg.tar.gz | \$T xpf - || echo TAR-ERROR
+rm -f $GWORK/pkg.tar.gz
+v=\`cat $DB/$name/version 2>/dev/null\`
+if [ "\$v" = "$ver" ]; then echo INSTALL-OK; else echo "version file says '\$v'"; exit 1; fi
+if [ -f $DB/$name/post-install ]; then
+  PKG_NAME=$name PKG_VERSION=$ver ROOT_DIR= sh $DB/$name/post-install && echo POST-INSTALL-OK
+fi
+SH
+  out=$(cat "$WORK/pkg.out")
+    need INSTALL-OK "$out" || die "packages: install of $name failed: $out"
+    case "$out" in *TAR-ERROR*) die "packages: tar reported an error for $name: $out" ;; esac
+    n_new=$((n_new + 1))
+  done < "$WORK/order"
+  say "packages: $n_new installed, $n_done already present"
+}
+
+# ---------------------------------------------------------------- pkgtree
+step_pkgtree() {
+  commit=$(git -C "$top/openstep-pkg" rev-parse HEAD) || die "pkgtree: openstep-pkg submodule missing"
+  out=$(g "cat /usr/local/openstep-pkg/.provision-commit 2>/dev/null")
+  if [ "$out" = "$commit" ] && ! forced pkgtree; then say "pkgtree: /usr/local/openstep-pkg is at $commit"; return 0; fi
+  ensure_gwork
+  gitexport "$top/openstep-pkg" "$WORK/pt/openstep-pkg" || die "pkgtree: git archive failed"
+  echo "$commit" >| "$WORK/pt/openstep-pkg/.provision-commit"
+  gtar "$WORK/pt" openstep-pkg "$WORK/pkgtree.tar" || die "pkgtree: tar failed"
+  gput "$WORK/pkgtree.tar" "$GWORK/pkgtree.tar" || die "pkgtree: copy failed"
+  GUEST_TIMEOUT=1200 gscript pkgtree >| "$WORK/pkgtree.out" <<SH
+umask 022
+T=/usr/bin/gnutar; [ -x /usr/local/bin/gnutar ] && T=/usr/local/bin/gnutar
+cd /usr/local && \$T xpf $GWORK/pkgtree.tar && chmod 755 /usr/local/openstep-pkg && echo PKGTREE-OK
+rm -f $GWORK/pkgtree.tar
+SH
+  out=$(cat "$WORK/pkgtree.out")
+  need PKGTREE-OK "$out" || die "pkgtree: $out"
+  say "pkgtree: /usr/local/openstep-pkg at $commit"
+}
+
+# ---------------------------------------------------------------- dotfiles
+step_dotfiles() {
+  home_dir; ensure_gwork
+  bc="$CACHE/bash-completion-1.3-openstep.tar.gz"
+  if [ ! -f "$bc" ]; then
+    mkdir -p "$CACHE" && (cd "$CACHE" && sh "$top/openstep-dotfiles/tools/fetch-bash-completion.sh") || die "dotfiles: bash-completion download failed"
+  fi
+  gitexport "$top/openstep-dotfiles" "$WORK/df/openstep-dotfiles" || die "dotfiles: git archive failed"
+  cp "$bc" "$WORK/df/openstep-dotfiles/" || exit 1
+  gtar "$WORK/df" openstep-dotfiles "$WORK/dotfiles.tar" || die "dotfiles: tar failed"
+  gput "$WORK/dotfiles.tar" "$GWORK/dotfiles.tar" || die "dotfiles: copy failed"
+  GUEST_TIMEOUT=900 gscript dotfiles >| "$WORK/dotfiles.out" <<SH
+cd $GWORK && rm -rf openstep-dotfiles && /usr/bin/gnutar xf dotfiles.tar && rm -f dotfiles.tar || exit 1
+cd openstep-dotfiles || exit 1
+# As root: the dotfiles go into the home of $USERNAME, plus the cron runner, termcap entries and bash-completion.
+sh install.sh $HOMEDIR || exit 1
+for f in .bashrc .bash_profile .inputrc; do
+  for x in $HOMEDIR/\$f $HOMEDIR/\$f.bak*; do [ -f "\$x" ] && chown $USERNAME "\$x"; done
+done
+# Login shell: bash, when the bash package is present.
+if [ -x /usr/local/bin/bash ]; then
+  if egrep '^/usr/local/bin/bash\$' /etc/shells >/dev/null; then :; else
+    [ -f /etc/shells.before-provision ] || cp -p /etc/shells /etc/shells.before-provision
+    echo /usr/local/bin/bash >> /etc/shells
+    echo "changed: /etc/shells"
+  fi
+  if [ "\`niutil -readprop . /users/$USERNAME shell\`" != /usr/local/bin/bash ]; then
+    niutil -createprop . /users/$USERNAME shell /usr/local/bin/bash && echo "changed: login shell of $USERNAME is /usr/local/bin/bash"
+  fi
+else
+  echo "no /usr/local/bin/bash: login shell unchanged"
+fi
+cd $GWORK && rm -rf openstep-dotfiles
+echo DOTFILES-OK
+SH
+  out=$(cat "$WORK/dotfiles.out")
+  echo "$out" | egrep -v '^(same|ok):' | sed 's/^/  /'
+  need DOTFILES-OK "$out" || die "dotfiles failed"
+  say "dotfiles: done"
+}
+
+# ---------------------------------------------------------------- tools (uname, neofetch)
+step_tools() {
+  ensure_gwork
+  for t in uname neofetch; do
+    gput "$top/openstep-dotfiles/bin/$t" "$GWORK/$t" || die "tools: copy of $t failed"
+  done
+  gscript tools >| "$WORK/tools.out" <<SH
+for t in uname neofetch; do
+  if cmp -s $GWORK/\$t /usr/local/bin/\$t; then echo "same: \$t"; rm -f $GWORK/\$t
+  else mv $GWORK/\$t /usr/local/bin/\$t && echo "installed: /usr/local/bin/\$t"; fi
+  chown root /usr/local/bin/\$t; chmod 755 /usr/local/bin/\$t
+done
+echo TOOLS-OK
+SH
+  out=$(cat "$WORK/tools.out")
+  need TOOLS-OK "$out" || die "tools: $out"
+  say "tools: uname and neofetch in /usr/local/bin"
+}
+
+# ---------------------------------------------------------------- sshd
+step_sshd() {
+  home_dir; ensure_gwork
+  if [ -z "$PUBKEY" ]; then
+    for k in ~/.ssh/id_ed25519.pub ~/.ssh/id_ecdsa.pub ~/.ssh/id_rsa.pub; do [ -f "$k" ] && { PUBKEY=$k; break; }; done
+  fi
+  [ -n "$PUBKEY" ] || die "sshd: no public key; give --pubkey FILE.pub"
+  case "$PUBKEY" in *.pub) ;; *) die "sshd: $PUBKEY is not a .pub file; give a public key only" ;; esac
+  grep -q 'PRIVATE KEY' "$PUBKEY" && die "sshd: $PUBKEY holds a private key"
+  head -1 "$PUBKEY" | grep -Eq '^(ssh-|ecdsa-)' || die "sshd: $PUBKEY is not an OpenSSH public key"
+  out=$(g "[ -x /usr/local/sbin/sshd ] && echo SSHD-PRESENT")
+  need SSHD-PRESENT "$out" || die "sshd: OpenSSH is not installed (run the packages step first)"
+  head -1 "$PUBKEY" >| "$WORK/mac.pub"
+  gput "$WORK/mac.pub" "$GWORK/mac.pub" || die "sshd: copy of the key failed"
+  gput "$top/openstep-dotfiles/sshd/setup.sh" "$GWORK/sshd-setup.sh" || die "sshd: copy of setup.sh failed"
+  gscript sshd >| "$WORK/sshd.out" <<SH
+sh $GWORK/sshd-setup.sh $USERNAME $GWORK/mac.pub
+rm -f $GWORK/mac.pub $GWORK/sshd-setup.sh
+if ps -ax | egrep ' /usr/local/sbin/sshd' | egrep -v egrep >/dev/null; then echo "sshd runs"
+else /usr/local/sbin/sshd && echo "sshd started"; fi
+ps -ax | egrep ' /usr/local/sbin/sshd' | egrep -v egrep >/dev/null && echo SSHD-OK
+SH
+  out=$(cat "$WORK/sshd.out")
+  echo "$out" | egrep -v '^(ok|same):' | sed 's/^/  /'
+  need SSHD-OK "$out" || die "sshd failed"
+  say "sshd: key login for $USERNAME with $(basename "$PUBKEY")"
+}
+
+# ---------------------------------------------------------------- clipsync
+step_clipsync() {
+  out=$(g "[ -x /usr/local/bin/nxpbsync ] && egrep '^# BEGIN CLIPSYNC' /etc/rc.local >/dev/null && echo CLIP-PRESENT")
+  if need CLIP-PRESENT "$out" && ! forced clipsync; then say "clipsync: already installed"; return 0; fi
+  cs="$top/openstep-clipsync"
+  if [ ! -x "$cs/mac/clipsyncd" ]; then
+    say "clipsync: build mac/clipsyncd"
+    (cd "$cs/mac" && swiftc -O -o clipsyncd clipsyncd.swift -liconv) || die "clipsync: swiftc failed"
+  fi
+  if [ -n "${OPENSTEP_VM:-}" ] && [ $CLIPLIVE = no ]; then
+    # A build VM with the real token would take the clipboard link from the main VM (clipsyncd keeps one guest).
+    # Use a throwaway token: clipsyncd refuses the build VM, and the main VM keeps its link.
+    say "clipsync: build VM: a throwaway token is used (--clipsync-live uses the real one)"
+    mkdir -p "$WORK/cliphome"
+    HOME="$WORK/cliphome" sh "$cs/install-guest.sh" install || die "clipsync: install-guest.sh failed"
+  else
+    sh "$cs/install-guest.sh" install || die "clipsync: install-guest.sh failed"
+  fi
+  out=$(g "[ -x /usr/local/bin/nxpbsync ] && egrep '^# BEGIN CLIPSYNC' /etc/rc.local >/dev/null && echo CLIP-PRESENT")
+  need CLIP-PRESENT "$out" || die "clipsync: nxpbsync or its rc.local block is missing after the install"
+  say "clipsync: installed"
+}
+
+# ---------------------------------------------------------------- claude
+step_claude() {
+  home_dir
+  out=$(g "[ -x /usr/local/lib/claude/nxnode ] && [ -f /usr/local/lib/claude/claude.qbc ] && [ -x /usr/local/bin/claude ] && echo CLAUDE-PRESENT")
+  if need CLAUDE-PRESENT "$out" && ! forced claude; then say "claude: runtime already installed (--force claude rebuilds it)"; return 0; fi
+  ensure_gwork
+  X="$top/openstep-xtools"; C="$top/openstep-claude"
+  for p in node npm clang python3 perl; do command -v $p >/dev/null || die "claude: $p is missing on the Mac"; done
+  # Mac side: dependencies (the same steps as bootstrap.sh) and the sysroot from this guest.
+  ls -d "$X"/third_party/musl-* >/dev/null 2>&1 || "$X/fetch-musl.sh" || die "claude: fetch-musl failed"
+  [ -d "$X/sysroot/NextDeveloper/Headers" ] || "$X/fetch-sysroot.sh" || die "claude: fetch-sysroot failed"
+  [ -f "$C/pkg/package/cli.js" ] || "$C/fetch-cli.sh" || die "claude: fetch-cli failed"
+  [ -d "$C/third_party/bearssl" ] || "$C/fetch-deps.sh" || die "claude: fetch-deps failed"
+  [ -f "$C/quickjs-ng/quickjs.c" ] || git -C "$C" submodule update --init quickjs-ng || die "claude: quickjs-ng submodule missing"
+  [ -d "$C/node_modules" ] || (cd "$C" && npm ci --silent) || die "claude: npm ci failed"
+  say "claude: bundle cli.js (c) Anthropic PBC with the shim"
+  (cd "$C" && node bin/bundle.mjs) || die "claude: bundle failed"
+  say "claude: build nxnode (compile on the Mac, assemble and link in the guest; about 10 to 30 minutes)"
+  bdir=/private/tmp/osprov-build
+  g "rm -rf $bdir; mkdir $bdir" >/dev/null
+  (
+    cd "$C" || exit 1
+    export NXBUILD_DIR="$C/build" NXGUEST_DIR=$bdir GUEST_TIMEOUT=3600
+    "$X/bin/mkcompat" || exit 1
+    Q=quickjs-ng; B=third_party/bearssl
+    "$X/bin/nxbuild" nxnode -O2 -D_GNU_SOURCE -DQJS_VERSION_SUFFIX='""' -DBR_AES_X86NI=0 -DBR_SSE2=0 -DBR_RDRAND=0 \
+      -DBR_POWER8=0 -DBR_INT128=0 -DBR_UMUL128=0 -DBR_USE_UNIX_TIME=1 -I$Q -I$B/inc -I$B/src -Ihost -- \
+      host/nxnode.c host/nx.c $Q/quickjs.c $Q/libregexp.c $Q/libunicode.c $Q/dtoa.c $Q/quickjs-libc.c \
+      $(find $B/src -name '*.c') build/nxcompat/*.s
+  ) >| "$WORK/nxbuild.log" 2>&1
+  out=$(g "[ -x $bdir/nxnode/nxnode ] && echo NXNODE-OK")
+  need NXNODE-OK "$out" || { tail -40 "$WORK/nxbuild.log"; die "claude: nxnode build failed"; }
+  gput "$C/build/claude.mjs" "$bdir/claude.mjs" || die "claude: copy of claude.mjs failed"
+  say "claude: compile claude.qbc in the guest (about 1 to 3 minutes)"
+  out=$(GUEST_TIMEOUT=1800 g "cd $bdir && nxnode/nxnode --compile claude.mjs claude.qbc 2>&1; [ -s claude.qbc ] && echo QBC-OK")
+  need QBC-OK "$out" || die "claude: bytecode compile failed: $out"
+  T="$C/tools"
+  for f in claude rg rg.js which sha256sum sha256sum.js; do gput "$T/$f" "$GWORK/t-$f" || die "claude: copy of $f failed"; done
+  head -c 64 /dev/urandom >| "$WORK/seed"
+  gput "$WORK/seed" "$GWORK/seed" || die "claude: copy of the seed failed"
+  rm -f "$WORK/seed"
+  gscript claude >| "$WORK/claude.out" <<SH
+umask 022
+L=/usr/local/lib/claude; s=\`date +%Y%m%d-%H%M%S\`
+for d in /usr/local/lib \$L \$L/bin; do [ -d \$d ] || mkdir \$d || exit 1; done
+# Back up the old runtime before the copy.
+for f in nxnode claude.qbc; do
+  if [ -f \$L/\$f ] && cmp -s \$L/\$f $bdir/\$f; then :; else
+    [ -f \$L/\$f ] && cp -p \$L/\$f \$L/\$f.bak-\$s && echo "backup: \$L/\$f.bak-\$s"
+    cp $bdir/\$f \$L/\$f || exit 1
+  fi
+done
+cp $GWORK/t-claude /usr/local/bin/claude && cp $GWORK/t-rg /usr/local/bin/rg && cp $GWORK/t-sha256sum /usr/local/bin/sha256sum || exit 1
+cp $GWORK/t-rg.js \$L/rg.js && cp $GWORK/t-sha256sum.js \$L/sha256sum.js && cp $GWORK/t-which \$L/bin/which || exit 1
+rm -f $GWORK/t-*
+chown root /usr/local/bin/claude /usr/local/bin/rg /usr/local/bin/sha256sum \$L/nxnode \$L/claude.qbc \$L/rg.js \$L/sha256sum.js \$L/bin/which
+chmod 755 /usr/local/bin/claude /usr/local/bin/rg /usr/local/bin/sha256sum \$L \$L/bin \$L/nxnode \$L/bin/which
+chmod 644 \$L/claude.qbc \$L/rg.js \$L/sha256sum.js
+# Random seed for nxnode (OPENSTEP has no /dev/random). Keep an existing seed.
+if [ -f $HOMEDIR/.nxnode-seed ]; then rm -f $GWORK/seed; else mv $GWORK/seed $HOMEDIR/.nxnode-seed; fi
+chown $USERNAME $HOMEDIR/.nxnode-seed; chmod 600 $HOMEDIR/.nxnode-seed
+rm -rf $bdir
+echo CLAUDE-OK
+SH
+  out=$(cat "$WORK/claude.out")
+  need CLAUDE-OK "$out" || die "claude: install failed: $out"
+  say "claude: runtime installed in /usr/local/lib/claude, launcher /usr/local/bin/claude"
+}
+
+# ---------------------------------------------------------------- modes
+step_modes() {
+  home_dir
+  GUEST_TIMEOUT=1800 gscript modes >| "$WORK/modes.out" <<SH
+# Root has umask 077. Make the package database and the installed trees readable for every user.
+# Never open /usr/local/etc as a whole: it holds the SSH host keys and tokens.
+for d in /usr/local /usr/local/var /usr/local/var/pkg /usr/local/var/pkg/db $DB; do
+  [ -d \$d ] && chmod 755 \$d
+done
+if [ -d $DB ]; then
+  for p in $DB/*; do
+    [ -d \$p ] || continue
+    chmod 755 \$p; chmod go+r \$p/*
+    while read f; do
+      case "\$f" in */ssl/private|*/ssl/private/*|*ssh_host_*|*.token|/usr/local/etc) continue ;; esac
+      if [ -d "\$f" ]; then chmod go+rx "\$f"; elif [ -f "\$f" ]; then chmod go+r "\$f"; fi
+    done < \$p/manifest
+  done
+fi
+for t in /usr/local/lib/claude /usr/local/share/bash-completion /usr/local/openstep-pkg; do
+  [ -d \$t ] || continue
+  find \$t -type d -exec chmod go+rx {} \;
+  find \$t -type f -exec chmod go+r {} \;
+done
+# sshd refuses key login when the home directory is group or world writable.
+chmod 755 $HOMEDIR
+echo MODES-OK
+SH
+  out=$(cat "$WORK/modes.out")
+  need MODES-OK "$out" || die "modes: $out"
+  say "modes: /usr/local/var trees 755, installed files world-readable, $HOMEDIR 755"
+}
+
+# ---------------------------------------------------------------- selfcheck
+step_selfcheck() {
+  home_dir
+  GUEST_TIMEOUT=900 gscript selfcheck >| "$WORK/selfcheck.out" <<'SH'
+U=__USER__
+r() { if [ "$2" = yes ]; then echo "CHECK $1 PASS $3"; else echo "CHECK $1 FAIL $3"; fi; }
+v=`/usr/local/bin/bash -c 'echo $BASH_VERSION' 2>&1`; s=`niutil -readprop . /users/$U shell`
+ok=no; [ -n "$v" ] && [ "$s" = /usr/local/bin/bash ] && ok=yes
+r bash $ok "version $v, login shell $s"
+a=`su $U -c "/usr/local/bin/bash -ic 'alias ls'" 2>/dev/null`
+c=`/usr/local/bin/ls --color=always -d / 2>/dev/null | od -c | egrep -c 033`
+ok=no; case "$a" in *--color*) [ "$c" -gt 0 ] && ok=yes ;; esac
+r colour-ls $ok "$a"
+ok=no; ps -ax | egrep ' /usr/local/sbin/sshd' | egrep -v egrep >/dev/null && ok=yes
+r sshd-process $ok ""
+o=`su $U -c "/usr/local/bin/claude --version" 2>&1 | tail -1`
+ok=no; case "$o" in *2.1.112*) ok=yes ;; esac
+r claude-version $ok "$o (as $U)"
+o=`/usr/local/bin/uname -a 2>&1`
+ok=no; case "$o" in OPENSTEP*) ok=yes ;; esac
+r uname $ok "$o"
+o=`su $U -c "/usr/local/bin/neofetch --stdout" 2>&1 | egrep '^OS:'`
+ok=no; case "$o" in *OPENSTEP*) ok=yes ;; esac
+r neofetch $ok "$o"
+ok=no; [ -x /usr/local/bin/nxpbsync ] && egrep '^# BEGIN CLIPSYNC' /etc/rc.local >/dev/null && ok=yes
+r clipsync-installed $ok ""
+m=`ls -ld /usr/local/var /usr/local/var/pkg __HOME__ | awk '{print $1}' | sort -u`
+ok=no; [ "$m" = drwxr-xr-x ] && ok=yes
+r modes $ok "/usr/local/var, /usr/local/var/pkg, __HOME__: $m"
+echo SELFCHECK-DONE
+SH
+  out=$(cat "$WORK/selfcheck.out")
+  need SELFCHECK-DONE "$out" || die "selfcheck: $out"
+  results=$(echo "$out" | grep '^CHECK ')
+  # SSH from the Mac: the forwarded port of this VM.
+  port=2223
+  if [ -n "${OPENSTEP_VM:-}" ]; then
+    idx=$(cat "$(dirname "$GUEST")/vms/$OPENSTEP_VM/index" 2>/dev/null)
+    [ -n "$idx" ] && port=$((2200 + 10 * idx))
+  fi
+  so=$(ssh -p $port -o BatchMode=yes -o ConnectTimeout=60 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+       -o LogLevel=ERROR "$USERNAME@127.0.0.1" 'echo SSH-OK' 2>&1)
+  if need SSH-OK "$so"; then results="$results
+CHECK ssh-login PASS port $port"; else results="$results
+CHECK ssh-login FAIL port $port: $(echo "$so" | tail -1)"; fi
+  echo
+  echo "Self-check ($TARGET):"
+  echo "$results" | awk '{d=""; for (i = 4; i <= NF; i++) d = d " " $i; printf "  %-20s %-5s%s\n", $2, $3, d}'
+  echo "$results" | grep -q ' FAIL' && return 1
+  return 0
+}
+
+# The selfcheck heredoc is quoted (no expansion); substitute the values in gscript's input instead.
+gscript_selfcheck_filter() { sed -e "s#__USER__#$USERNAME#g" -e "s#__HOME__#$HOMEDIR#g"; }
+eval "$(declare -f gscript | sed '1s/gscript/gscript_raw/')"
+gscript() { if [ "$1" = selfcheck ]; then gscript_selfcheck_filter | gscript_raw "$@"; else gscript_raw "$@"; fi; }
+
+# ---------------------------------------------------------------- main
+say "target: $TARGET through $GUEST"
+rc=0
+for s in $STEPS; do
+  want $s || continue
+  echo "== $s"
+  if [ $s = selfcheck ]; then step_selfcheck || rc=1; else step_$s; fi
+done
+want selfcheck || say "done (no self-check)"
+g "rm -rf $GWORK" >/dev/null
+exit $rc
