@@ -80,7 +80,7 @@ Other options:
 | `--clipsync-live` | In a build VM, use the real clipsync token (see the `clipsync` step). |
 | `--list` | List the steps. |
 
-A full run takes about 30 to 60 minutes. Most of the time is the `claude` step.
+A full run took about 15 minutes in a build VM. The `claude` step is the longest.
 Each step checks the guest first. It does nothing when its work is already done. You can run `provision` again at any time.
 
 ### Steps

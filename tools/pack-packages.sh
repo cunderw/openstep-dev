@@ -51,6 +51,7 @@ out=$(g "[ -x /usr/local/bin/bash ] && [ -x /usr/local/bin/gnutar ] && echo TOOL
 need TOOLS-OK "$out" || { echo "pack-packages: the guest needs /usr/local/bin/bash and /usr/local/bin/gnutar" >&2; exit 1; }
 need MKDIR-OK "$out" || { echo "pack-packages: cannot make $GWORK in the guest: $out" >&2; exit 1; }
 cleanup_guest() { g "rm -rf $GWORK" >/dev/null; }
+trap 'cleanup_guest; rm -rf "$WORK"' EXIT
 
 # Installed packages: "PKG name version" lines.
 list=$(g "cd $DB && for p in *; do [ -f \$p/version ] && [ -f \$p/manifest ] && echo PKG \$p \`cat \$p/version\`; done; echo LIST-OK")
