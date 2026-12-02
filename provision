@@ -309,7 +309,7 @@ step_claude() {
   [ -d "$C/node_modules" ] || (cd "$C" && npm ci --silent) || die "claude: npm ci failed"
   say "claude: bundle cli.js (c) Anthropic PBC with the shim"
   (cd "$C" && node bin/bundle.mjs) || die "claude: bundle failed"
-  say "claude: build nxnode (compile on the Mac, assemble and link in the guest; about 10 to 30 minutes)"
+  say "claude: build nxnode (compile on the Mac, assemble and link in the guest; about 2 to 30 minutes)"
   bdir=/private/tmp/osprov-build
   g "rm -rf $bdir; mkdir $bdir" >/dev/null
   (
@@ -338,10 +338,13 @@ umask 022
 L=/usr/local/lib/claude; s=\`date +%Y%m%d-%H%M%S\`
 for d in /usr/local/lib \$L \$L/bin; do [ -d \$d ] || mkdir \$d || exit 1; done
 # Back up the old runtime before the copy.
-for f in nxnode claude.qbc; do
-  if [ -f \$L/\$f ] && cmp -s \$L/\$f $bdir/\$f; then :; else
-    [ -f \$L/\$f ] && cp -p \$L/\$f \$L/\$f.bak-\$s && echo "backup: \$L/\$f.bak-\$s"
-    cp $bdir/\$f \$L/\$f || exit 1
+# nxbuild links nxnode as $bdir/nxnode/nxnode.
+for f in nxnode/nxnode claude.qbc; do
+  t=\`basename \$f\`
+  [ -f $bdir/\$f ] || { echo "missing $bdir/\$f"; exit 1; }
+  if [ -f \$L/\$t ] && cmp -s \$L/\$t $bdir/\$f; then :; else
+    [ -f \$L/\$t ] && cp -p \$L/\$t \$L/\$t.bak-\$s && echo "backup: \$L/\$t.bak-\$s"
+    cp $bdir/\$f \$L/\$t || exit 1
   fi
 done
 cp $GWORK/t-claude /usr/local/bin/claude && cp $GWORK/t-rg /usr/local/bin/rg && cp $GWORK/t-sha256sum /usr/local/bin/sha256sum || exit 1
@@ -403,10 +406,6 @@ r() { if [ "$2" = yes ]; then echo "CHECK $1 PASS $3"; else echo "CHECK $1 FAIL 
 v=`/usr/local/bin/bash -c 'echo $BASH_VERSION' 2>&1`; s=`niutil -readprop . /users/$U shell`
 ok=no; [ -n "$v" ] && [ "$s" = /usr/local/bin/bash ] && ok=yes
 r bash $ok "version $v, login shell $s"
-a=`su $U -c "/usr/local/bin/bash -ic 'alias ls'" 2>/dev/null`
-c=`/usr/local/bin/ls --color=always -d / 2>/dev/null | od -c | egrep -c 033`
-ok=no; case "$a" in *--color*) [ "$c" -gt 0 ] && ok=yes ;; esac
-r colour-ls $ok "$a"
 ok=no; ps -ax | egrep ' /usr/local/sbin/sshd' | egrep -v egrep >/dev/null && ok=yes
 r sshd-process $ok ""
 o=`su $U -c "/usr/local/bin/claude --version" 2>&1 | tail -1`
@@ -439,6 +438,12 @@ SH
   if need SSH-OK "$so"; then results="$results
 CHECK ssh-login PASS port $port"; else results="$results
 CHECK ssh-login FAIL port $port: $(echo "$so" | tail -1)"; fi
+  # Colour ls in an interactive bash of an SSH session: the alias and the escape sequence of GNU ls.
+  co=$(ssh -p $port -o BatchMode=yes -o ConnectTimeout=60 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+       -o LogLevel=ERROR "$USERNAME@127.0.0.1" "bash -ic 'alias ls; ls --color=always -d /' 2>/dev/null" 2>&1)
+  if echo "$co" | grep -q -- '--color' && printf '%s' "$co" | grep -q $'\033\\['; then results="$results
+CHECK colour-ls PASS $(echo "$co" | grep alias)"; else results="$results
+CHECK colour-ls FAIL $(echo "$co" | head -1)"; fi
   echo
   echo "Self-check ($TARGET):"
   echo "$results" | awk '{d=""; for (i = 4; i <= NF; i++) d = d " " $i; printf "  %-20s %-5s%s\n", $2, $3, d}'
@@ -453,6 +458,7 @@ gscript() { if [ "$1" = selfcheck ]; then gscript_selfcheck_filter | gscript_raw
 
 # ---------------------------------------------------------------- main
 say "target: $TARGET through $GUEST"
+ensure_gwork
 rc=0
 for s in $STEPS; do
   want $s || continue
