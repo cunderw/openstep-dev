@@ -1,0 +1,18 @@
+[submodule "openstep-qemu-env"]
+	path = openstep-qemu-env
+	url = https://github.com/cunderw/openstep-qemu-env.git
+[submodule "openstep-xtools"]
+	path = openstep-xtools
+	url = https://github.com/cunderw/openstep-xtools.git
+[submodule "openstep-claude"]
+	path = openstep-claude
+	url = https://github.com/cunderw/openstep-claude.git
+[submodule "openstep-clipsync"]
+	path = openstep-clipsync
+	url = https://github.com/cunderw/openstep-clipsync.git
+[submodule "openstep-dotfiles"]
+	path = openstep-dotfiles
+	url = https://github.com/cunderw/openstep-dotfiles.git
+[submodule "openstep-pkg"]
+	path = openstep-pkg
+	url = https://github.com/cunderw/openstep-pkg.git
