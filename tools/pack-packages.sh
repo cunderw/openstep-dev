@@ -11,7 +11,8 @@
 # For each package, the script reads the file list that "pkg install" wrote
 # (/usr/local/var/pkg/db/installed/PKG/manifest). It packs the files and links of that list,
 # the empty directories of that list, and the database entry of the package.
-# It writes OUTDIR/PKG-VERSION-openstep42-i386.tar.gz, OUTDIR/PACKAGES (name, version, file) and OUTDIR/SHA256SUMS.
+# It writes OUTDIR/PKG-VERSION-openstep42-i386.tar.gz, adds it to OUTDIR/PACKAGES (name, version, file),
+# and writes OUTDIR/SHA256SUMS over PACKAGES and every *.tar.gz in OUTDIR. Other tarballs stay out of PACKAGES.
 #
 # Rules:
 # - The script changes nothing in the guest. It writes temporary files in /private/tmp/ospack.* and removes them.
@@ -179,26 +180,23 @@ SH
     echo "pack-packages: $p tar holds an absolute or .. path"; status=1; continue
   fi
   gzip -9n < "$WORK/p.tar" >| "$OUT/$name.tmp" && mv -f "$OUT/$name.tmp" "$OUT/$name" || { status=1; continue; }
-  # Remove older tarballs of the same package.
-  for old in "$OUT/$p"-*-openstep42-i386.tar.gz; do
-    [ "$old" = "$OUT/$name" ] && continue
-    case "$(basename "$old")" in "$p"-[0-9]*) rm -f "$old" ;; esac
-  done
+  # Remove the older tarball of this package, but only one that PACKAGES lists (never another tool's file).
+  old=$(awk -v p="$p" '$1 == p {print $3}' "$OUT/PACKAGES" 2>/dev/null)
+  [ -n "$old" ] && [ "$old" != "$name" ] && rm -f "$OUT/$old"
+  echo "$p $ver $name" >> "$WORK/packed"
   echo "wrote $name ($(wc -c < "$OUT/$name" | tr -d ' ') bytes, $(wc -l < "$WORK/expect" | tr -d ' ') members)"
 done
 cleanup_guest
 
-# Index and checksums over every tarball in OUTDIR. PACKAGES lines: NAME VERSION FILE.
-# The name and version come from the database entry inside each tarball.
+# Index. PACKAGES lines: NAME VERSION FILE. It lists only the tarballs of this script:
+# the old lines whose file still exists, with the packages of this run replacing their old lines.
+# Other tarballs in OUTDIR (for example optional ones from another tool) stay out of PACKAGES,
+# so provision does not install them. SHA256SUMS covers PACKAGES and every tarball in OUTDIR.
+touch "$WORK/packed"
 ( cd "$OUT" || exit 1
-  : >| PACKAGES.tmp
-  for f in *-openstep42-i386.tar.gz; do
-    [ -f "$f" ] || continue
-    n=$(tar tzf "$f" | sed -n 's#^usr/local/var/pkg/db/installed/\([^/]*\)/version$#\1#p' | head -1)
-    v=$(tar xzOf "$f" "usr/local/var/pkg/db/installed/$n/version" | head -1)
-    echo "$n $v $f" >> PACKAGES.tmp
-  done
-  sort PACKAGES.tmp >| PACKAGES; rm -f PACKAGES.tmp
-  shasum -a 256 PACKAGES *-openstep42-i386.tar.gz >| SHA256SUMS )
+  { [ -f PACKAGES ] && awk 'FILENAME == ARGV[1] {new[$1] = 1; next} !($1 in new)' "$WORK/packed" PACKAGES |
+      while read -r n v f; do [ -f "$f" ] && echo "$n $v $f"; done
+    cat "$WORK/packed"; } | LC_ALL=C sort >| PACKAGES.tmp && mv -f PACKAGES.tmp PACKAGES
+  shasum -a 256 PACKAGES *.tar.gz >| SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS )
 echo "index: $OUT/PACKAGES, checksums: $OUT/SHA256SUMS"
 exit $status
