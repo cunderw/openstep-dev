@@ -6,6 +6,8 @@
 # --guest PATH  the guest control script (openstep-qemu-env/guest). Default: ../openstep-qemu-env/guest.
 # --vm NAME     use build VM NAME (the same as OPENSTEP_VM=NAME).
 # -o OUTDIR     output directory on the Mac. Put it outside every repository.
+# --allow-changed  pack a file that changed after its install as it is now, when it has no FILE.orig-* copy
+#               (for example binaries that were stripped after the install).
 # PKG...        pack only these packages. Default: all packages in /usr/local/var/pkg/db/installed.
 #
 # For each package, the script reads the file list that "pkg install" wrote
@@ -20,18 +22,22 @@
 # - It leaves out */info/dir. Several packages install this index file; the last one wins.
 # - */lib/charset.alias is a shared gnulib file. Later builds rewrite it. The script packs it as it is now.
 # - A file that changed after the install (newer than the manifest) is packed from its pristine copy FILE.orig-*.
-#   If no such copy exists, the script stops. Example: sshd_config after sshd/setup.sh.
+#   If no such copy exists, the script stops (with --allow-changed: it packs the file as it is now).
+#   Example: sshd_config after sshd/setup.sh.
+# - Files keep their owner, group and mode (for example top: root, group kmem, mode 2755).
 # - The guest needs /usr/local/bin/bash and /usr/local/bin/gnutar (the openstep-pkg packages bash and tar).
 set -u
 top="$(cd "$(dirname "$0")/.." && pwd)"
 GUEST="$top/openstep-qemu-env/guest"
 OUT=
+ALLOW_CHANGED=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --guest) GUEST=$2; shift 2 ;;
     --vm) export OPENSTEP_VM=$2; shift 2 ;;
     -o) OUT=$2; shift 2 ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    --allow-changed) ALLOW_CHANGED=yes; shift ;;
+    -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d'; exit 0 ;;
     -*) echo "pack-packages: unknown option $1" >&2; exit 64 ;;
     *) break ;;
   esac
@@ -83,7 +89,7 @@ gput "$WORK/scan.sh" "$GWORK/scan.sh" || { cleanup_guest; exit 1; }
 # Mac-side filter: reads the scan, writes the tar list, the override list and the expected member list.
 cat > "$WORK/filter.py" <<'PY'
 import re, sys
-scan, listf, ovf, expf = sys.argv[1:5]
+scan, listf, ovf, expf, allow = sys.argv[1:6]
 deny = re.compile(r'^/me(/|$)|^/usr/local/lib/claude(/|$)|ssh_host_|\.token$|authorized_keys|/\.ssh(/|$)|id_rsa|id_ed25519|id_ecdsa|\.netrc$|credentials')
 types, orig, dbfiles = {}, {}, []
 for line in open(scan):
@@ -95,7 +101,7 @@ for line in open(scan):
     elif t == 'DB': dbfiles.append(rest)
     elif t in ('f', 'F', 'l', 'd', '-'): types[rest] = t
     else: sys.exit('unexpected scan line: ' + line)
-errors, members, overrides, skipped, shared = [], [], [], [], []
+errors, members, overrides, skipped, shared, asis = [], [], [], [], [], []
 paths = sorted(types)
 for f in paths + dbfiles:
     if deny.search(f): errors.append('refused path (credential or private tree): ' + f)
@@ -109,6 +115,7 @@ for f in paths:
     elif t == 'F':
         if re.search(r'/lib/charset\.alias$', f): members.append(f); shared.append(f)
         elif f in orig: overrides.append((f, orig[f]))
+        elif allow == 'yes': members.append(f); asis.append(f)
         else: errors.append('changed after install and no ' + f + '.orig-* copy: ' + f)
     else: members.append(f)
 members += dbfiles
@@ -123,6 +130,7 @@ with open(expf, 'w') as fh:
     for f in [m[1:] for m in members] + [f[1:] for f, _ in overrides]: fh.write(f + '\n')
 for f in skipped: print('skipped ' + f)
 for f in shared: print('shared file, packed as it is now: ' + f)
+for f in asis: print('changed after install, packed as it is now: ' + f)
 for f, o in overrides: print('pristine ' + f + ' from ' + o)
 print('members %d' % (len(members) + len(overrides)))
 PY
@@ -139,7 +147,7 @@ for p in $pkgs; do
   if ! tail -1 "$WORK/scan.out" 2>/dev/null | grep -qx SCAN-OK; then
     echo "pack-packages: scan of $p failed"; status=1; continue
   fi
-  if ! python3 -I "$WORK/filter.py" "$WORK/scan.out" "$WORK/list" "$WORK/over" "$WORK/expect"; then
+  if ! python3 -I "$WORK/filter.py" "$WORK/scan.out" "$WORK/list" "$WORK/over" "$WORK/expect" "$ALLOW_CHANGED"; then
     echo "pack-packages: $p not packed"; status=1; continue
   fi
   gput "$WORK/list" "$GWORK/list" || { status=1; continue; }
@@ -147,7 +155,7 @@ for p in $pkgs; do
   cat > "$WORK/tar.sh" <<SH
 cd / || exit 1
 rm -rf $GWORK/stage $GWORK/p.tar
-/usr/local/bin/gnutar cf $GWORK/p.tar --no-recursion --owner=root --group=wheel -T $GWORK/list || exit 1
+/usr/local/bin/gnutar cf $GWORK/p.tar --no-recursion -T $GWORK/list || exit 1
 SH
   while read -r rel orig; do
     # OPENSTEP mkdir has no -p: make each parent directory in turn.
@@ -158,7 +166,7 @@ SH
     done
     cat >> "$WORK/tar.sh" <<SH
 cp -p "$orig" "$GWORK/stage/$rel" || exit 1
-/usr/local/bin/gnutar rf $GWORK/p.tar --no-recursion --owner=root --group=wheel -C $GWORK/stage "$rel" || exit 1
+/usr/local/bin/gnutar rf $GWORK/p.tar --no-recursion -C $GWORK/stage "$rel" || exit 1
 SH
   done < "$WORK/over"
   echo "echo TAR-OK" >> "$WORK/tar.sh"
@@ -189,14 +197,15 @@ done
 cleanup_guest
 
 # Index. PACKAGES lines: NAME VERSION FILE. It lists only the tarballs of this script:
-# the old lines whose file still exists, with the packages of this run replacing their old lines.
+# the old lines whose file still exists, then the packages of this run in the order of the command line.
+# provision installs in this order (tar first), so give new packages in dependency order.
 # Other tarballs in OUTDIR (for example optional ones from another tool) stay out of PACKAGES,
 # so provision does not install them. SHA256SUMS covers PACKAGES and every tarball in OUTDIR.
 touch "$WORK/packed"
 ( cd "$OUT" || exit 1
   { [ -f PACKAGES ] && awk 'FILENAME == ARGV[1] {new[$1] = 1; next} !($1 in new)' "$WORK/packed" PACKAGES |
       while read -r n v f; do [ -f "$f" ] && echo "$n $v $f"; done
-    cat "$WORK/packed"; } | LC_ALL=C sort >| PACKAGES.tmp && mv -f PACKAGES.tmp PACKAGES
+    cat "$WORK/packed"; } >| PACKAGES.tmp && mv -f PACKAGES.tmp PACKAGES
   shasum -a 256 PACKAGES *.tar.gz >| SHA256SUMS.tmp && mv -f SHA256SUMS.tmp SHA256SUMS )
 echo "index: $OUT/PACKAGES, checksums: $OUT/SHA256SUMS"
 exit $status
