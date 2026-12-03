@@ -11,23 +11,27 @@
 #   --pubkey FILE    public key for SSH login (default: ~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub)
 #   --only S1,S2     run only these steps
 #   --skip S1,S2     skip these steps
-#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree)
+#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree, netsurf)
 #   --clipsync-live  in a build VM, use the real clipsync token (see README)
+#   --with-dev       also install the optional development set: gcc42, cctools and make (step "dev")
+#   --with-netsurf   also install the NetSurf web browser in /LocalApps (step "netsurf")
 #   --list           list the steps and stop
 #
-# Steps, in order: check packages pkgtree dotfiles tools sshd clipsync claude modes selfcheck.
+# Steps, in order: check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf modes selfcheck.
+# The steps dev and netsurf are optional: they run only with --with-dev, --with-netsurf, or --only.
 # Each step checks the guest first and does nothing when its work is already done.
 # The script never copies a private key or a Claude credential into the guest,
 # and it never runs claude as root.
 set -u
 top="$(cd "$(dirname "$0")" && pwd)"
-STEPS="check packages pkgtree dotfiles tools sshd clipsync claude modes selfcheck"
+STEPS="check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf modes selfcheck"
+OPTIONAL=" dev netsurf "
 GUEST="$top/openstep-qemu-env/guest"
 USERNAME=me
-PKGDIR= RELEASE= PUBKEY= ONLY= SKIP= FORCE= CLIPLIVE=no
+WITH= PKGDIR= PKGDIR_OK= RELEASE= PUBKEY= ONLY= SKIP= FORCE= CLIPLIVE=no
 RELEASE_URL="${OPENSTEP_RELEASE_URL:-https://github.com/cunderw/openstep-dev/releases/download}"
 
-usage() { sed -n '2,23p' "$0"; }
+usage() { sed -n '2,24p' "$0"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --guest) GUEST=$2; shift 2 ;;
@@ -40,6 +44,8 @@ while [ $# -gt 0 ]; do
     --skip) SKIP=",$2,"; shift 2 ;;
     --force) FORCE=",$2,"; shift 2 ;;
     --clipsync-live) CLIPLIVE=yes; shift ;;
+    --with-dev) WITH="$WITH dev"; shift ;;
+    --with-netsurf) WITH="$WITH netsurf"; shift ;;
     --list) echo "$STEPS"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "provision: unknown argument $1" >&2; usage >&2; exit 64 ;;
@@ -63,7 +69,11 @@ HOMEDIR=
 TARGET="${OPENSTEP_VM:+build VM $OPENSTEP_VM}"; TARGET="${TARGET:-main VM}"
 
 want() {
-  [ -n "$ONLY" ] && case "$ONLY" in *",$1,"*) ;; *) return 1 ;; esac
+  if [ -n "$ONLY" ]; then case "$ONLY" in *",$1,"*) ;; *) return 1 ;; esac
+  else
+    # An optional step runs only when its --with option asks for it.
+    case "$OPTIONAL" in *" $1 "*) case " $WITH " in *" $1 "*) ;; *) return 1 ;; esac ;; esac
+  fi
   case "$SKIP" in *",$1,"*) return 1 ;; esac
   return 0
 }
@@ -104,37 +114,48 @@ home_dir() {
 }
 
 # ---------------------------------------------------------------- packages
+DEVPKGS="cctools make gcc42"   # optional development set (--with-dev), in install order
+
+# release_get FILE: download FILE of the release into the cache unless a verified copy is there.
+release_get() {
+  [ -f "$d/$1" ] && (cd "$d" && grep " $1\$" SHA256SUMS | shasum -a 256 -c - >/dev/null 2>&1) && return 0
+  say "download $1"
+  curl -fsSL -o "$d/$1.tmp" "$RELEASE_URL/$RELEASE/$1" && mv -f "$d/$1.tmp" "$d/$1" || die "cannot download $1"
+}
 fetch_release() {
   d="$CACHE/release-$RELEASE"; mkdir -p "$d" || exit 1
   for f in SHA256SUMS PACKAGES; do
     curl -fsSL -o "$d/$f.tmp" "$RELEASE_URL/$RELEASE/$f" && mv -f "$d/$f.tmp" "$d/$f" ||
       die "cannot download $f of release $RELEASE from $RELEASE_URL"
   done
-  while read -r n v f; do
-    [ -f "$d/$f" ] && (cd "$d" && grep " $f\$" SHA256SUMS | shasum -a 256 -c - >/dev/null 2>&1) && continue
-    say "download $f"
-    curl -fsSL -o "$d/$f.tmp" "$RELEASE_URL/$RELEASE/$f" && mv -f "$d/$f.tmp" "$d/$f" || die "cannot download $f"
-  done < "$d/PACKAGES"
+  while read -r n v f; do release_get "$f"; done < "$d/PACKAGES"
+  if want dev; then
+    for f in $(awk '{print $2}' "$d/SHA256SUMS"); do
+      for n in $DEVPKGS; do case "$f" in "$n"-[0-9]*-openstep42-i386.tar.gz) release_get "$f" ;; esac; done
+    done
+  fi
   PKGDIR=$d
 }
-
-step_packages() {
+pkgdir_ready() {
+  [ -n "$PKGDIR_OK" ] && return 0
   if [ -n "$RELEASE" ]; then fetch_release; fi
   [ -n "$PKGDIR" ] || die "packages: give --packages DIR or --release TAG (or --skip packages)"
   PKGDIR="$(cd "$PKGDIR" && pwd)" || exit 1
   [ -f "$PKGDIR/PACKAGES" ] && [ -f "$PKGDIR/SHA256SUMS" ] || die "packages: $PKGDIR has no PACKAGES or SHA256SUMS"
   (cd "$PKGDIR" && shasum -a 256 -c SHA256SUMS >/dev/null) || die "packages: checksum mismatch in $PKGDIR (shasum -a 256 -c SHA256SUMS)"
-  ensure_gwork
+  PKGDIR_OK=yes
+}
+
+# install_list LABEL FILE: install each "NAME VERSION TARBALL" line of FILE that is missing or has another version.
+install_list() {
   installed=$(g "[ -d $DB ] && cd $DB && for p in *; do [ -f \$p/version ] && echo PKG \$p \`cat \$p/version\`; done; echo LIST-OK")
-  need LIST-OK "$installed" || die "packages: cannot read $DB: $installed"
-  # The tar package goes first: the stock gnutar 1.12 truncates names that fill the 100-byte name field.
-  { grep '^tar ' "$PKGDIR/PACKAGES"; grep -v '^tar ' "$PKGDIR/PACKAGES"; } >| "$WORK/order"
+  need LIST-OK "$installed" || die "$1: cannot read $DB: $installed"
   n_done=0 n_new=0
   while read -r name ver file; do
     have=$(echo "$installed" | awk -v p="$name" '$1 == "PKG" && $2 == p {print $3}')
     if [ "$have" = "$ver" ]; then n_done=$((n_done + 1)); continue; fi
-    say "packages: install $name $ver${have:+ (replaces $have)}"
-    gput "$PKGDIR/$file" "$GWORK/pkg.tar.gz" || die "packages: copy of $file failed"
+    say "$1: install $name $ver${have:+ (replaces $have)}"
+    gput "$PKGDIR/$file" "$GWORK/pkg.tar.gz" || die "$1: copy of $file failed"
     GUEST_TIMEOUT=1800 gscript pkg >| "$WORK/pkg.out" <<SH
 umask 022
 T=/usr/bin/gnutar; [ -x /usr/local/bin/gnutar ] && T=/usr/local/bin/gnutar
@@ -152,12 +173,38 @@ if [ -f $DB/$name/post-install ]; then
   PKG_NAME=$name PKG_VERSION=$ver ROOT_DIR= sh $DB/$name/post-install && echo POST-INSTALL-OK
 fi
 SH
-  out=$(cat "$WORK/pkg.out")
-    need INSTALL-OK "$out" || die "packages: install of $name failed: $out"
-    case "$out" in *TAR-ERROR*) die "packages: tar reported an error for $name: $out" ;; esac
+    out=$(cat "$WORK/pkg.out")
+    need INSTALL-OK "$out" || die "$1: install of $name failed: $out"
+    case "$out" in *TAR-ERROR*) die "$1: tar reported an error for $name: $out" ;; esac
     n_new=$((n_new + 1))
-  done < "$WORK/order"
-  say "packages: $n_new installed, $n_done already present"
+  done < "$2"
+  say "$1: $n_new installed, $n_done already present"
+}
+
+step_packages() {
+  pkgdir_ready
+  # The tar package goes first: the stock gnutar 1.12 truncates names that fill the 100-byte name field.
+  { grep '^tar ' "$PKGDIR/PACKAGES"; grep -v '^tar ' "$PKGDIR/PACKAGES"; } >| "$WORK/order"
+  install_list packages "$WORK/order"
+}
+
+# ---------------------------------------------------------------- dev (optional: --with-dev)
+# GCC 4.2 (gcc-4.2, g++-4.2), cctools 806 and GNU make 3.81. These tarballs are in SHA256SUMS but not in PACKAGES.
+# Name and version come from the package database entry inside each tarball.
+step_dev() {
+  pkgdir_ready
+  out=$(g "[ -x /usr/local/bin/gnutar ] && echo GNUTAR-OK")
+  need GNUTAR-OK "$out" || die "dev: needs the tar package (gcc42 paths are longer than the old tar allows); run the packages step first"
+  : >| "$WORK/devorder"
+  for n in $DEVPKGS; do
+    f=$(cd "$PKGDIR" && ls "$n"-[0-9]*-openstep42-i386.tar.gz 2>/dev/null | tail -1)
+    [ -n "$f" ] || die "dev: no $n tarball in $PKGDIR"
+    grep -q " $f\$" "$PKGDIR/SHA256SUMS" || die "dev: $f is not in SHA256SUMS"
+    v=$(tar xzOf "$PKGDIR/$f" "usr/local/var/pkg/db/installed/$n/version" 2>/dev/null | head -1)
+    [ -n "$v" ] || die "dev: $f has no database entry for $n"
+    echo "$n $v $f" >> "$WORK/devorder"
+  done
+  install_list dev "$WORK/devorder"
 }
 
 # ---------------------------------------------------------------- pkgtree
@@ -364,6 +411,16 @@ SH
   say "claude: runtime installed in /usr/local/lib/claude, launcher /usr/local/bin/claude"
 }
 
+# ---------------------------------------------------------------- netsurf (optional: --with-netsurf)
+step_netsurf() {
+  out=$(g "[ -x /LocalApps/NetSurf.app/NetSurf ] && echo NETSURF-PRESENT")
+  if need NETSURF-PRESENT "$out" && ! forced netsurf; then say "netsurf: /LocalApps/NetSurf.app is installed"; return 0; fi
+  sh "$top/openstep-dotfiles/apps/install-netsurf.sh" "$GUEST" || die "netsurf: install-netsurf.sh failed"
+  out=$(g "[ -x /LocalApps/NetSurf.app/NetSurf ] && echo NETSURF-PRESENT")
+  need NETSURF-PRESENT "$out" || die "netsurf: /LocalApps/NetSurf.app/NetSurf is missing after the install"
+  say "netsurf: /LocalApps/NetSurf.app installed (open it in Workspace Manager)"
+}
+
 # ---------------------------------------------------------------- modes
 step_modes() {
   home_dir
@@ -422,6 +479,15 @@ r clipsync-installed $ok ""
 m=`ls -ld /usr/local/var /usr/local/var/pkg __HOME__ | awk '{print $1}' | sort -u`
 ok=no; [ "$m" = drwxr-xr-x ] && ok=yes
 r modes $ok "/usr/local/var, /usr/local/var/pkg, __HOME__: $m"
+if [ __DEV__ = yes ]; then
+  o=`/usr/local/bin/gcc-4.2 --version 2>&1 | head -1`
+  ok=no; case "$o" in *4.2.1*) ok=yes ;; esac
+  r gcc-4.2 $ok "$o"
+fi
+if [ __NETSURF__ = yes ]; then
+  ok=no; [ -x /LocalApps/NetSurf.app/NetSurf ] && ok=yes
+  r netsurf $ok "/LocalApps/NetSurf.app"
+fi
 echo SELFCHECK-DONE
 SH
   out=$(cat "$WORK/selfcheck.out")
@@ -452,7 +518,12 @@ CHECK colour-ls FAIL $(echo "$co" | head -1)"; fi
 }
 
 # The selfcheck heredoc is quoted (no expansion); substitute the values in gscript's input instead.
-gscript_selfcheck_filter() { sed -e "s#__USER__#$USERNAME#g" -e "s#__HOME__#$HOMEDIR#g"; }
+gscript_selfcheck_filter() {
+  dev=no; ns=no
+  { want dev || case " $WITH " in *" dev "*) true ;; *) false ;; esac; } && dev=yes
+  { want netsurf || case " $WITH " in *" netsurf "*) true ;; *) false ;; esac; } && ns=yes
+  sed -e "s#__USER__#$USERNAME#g" -e "s#__HOME__#$HOMEDIR#g" -e "s#__DEV__#$dev#g" -e "s#__NETSURF__#$ns#g"
+}
 eval "$(declare -f gscript | sed '1s/gscript/gscript_raw/')"
 gscript() { if [ "$1" = selfcheck ]; then gscript_selfcheck_filter | gscript_raw "$@"; else gscript_raw "$@"; fi; }
 

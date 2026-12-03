@@ -35,8 +35,8 @@ echo "== openstep-claude: npm packages"
 
 cat <<'TXT'
 
-Done. Next steps (see README.md, "Setup order"):
-  1. Supply the OPENSTEP disk image, QEMU and the drivers; start openstep-qemu-env/run-patched.sh.
-  2. With the VM running: openstep-xtools/fetch-sysroot.sh
-  3. Build and install Claude Code: see openstep-claude/README.md.
+Done. Next steps (see README.md, "Provision a guest (one command)"):
+  1. Install OPENSTEP from your own media: openstep-qemu-env/docs/INSTALL.md.
+  2. Start the guest (openstep-qemu-env/run-patched.sh).
+  3. Run ./provision --release TAG (or --packages DIR).
 TXT
