@@ -11,27 +11,28 @@
 #   --pubkey FILE    public key for SSH login (default: ~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub)
 #   --only S1,S2     run only these steps
 #   --skip S1,S2     skip these steps
-#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree, netsurf)
+#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree, netsurf, nexterm)
 #   --clipsync-live  in a build VM, use the real clipsync token (see README)
 #   --with-dev       also install the optional development set: gcc42, cctools and make (step "dev")
 #   --with-netsurf   also install the NetSurf web browser in /LocalApps (step "netsurf")
+#   --with-nexterm   also build NeXTerm.app from openstep-nexterm in the guest and install it in /LocalApps (step "nexterm")
 #   --list           list the steps and stop
 #
-# Steps, in order: check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf modes selfcheck.
-# The steps dev and netsurf are optional: they run only with --with-dev, --with-netsurf, or --only.
+# Steps, in order: check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf nexterm modes selfcheck.
+# The steps dev, netsurf and nexterm are optional: they run only with --with-dev, --with-netsurf, --with-nexterm, or --only.
 # Each step checks the guest first and does nothing when its work is already done.
 # The script never copies a private key or a Claude credential into the guest,
 # and it never runs claude as root.
 set -u
 top="$(cd "$(dirname "$0")" && pwd)"
-STEPS="check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf modes selfcheck"
-OPTIONAL=" dev netsurf "
+STEPS="check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf nexterm modes selfcheck"
+OPTIONAL=" dev netsurf nexterm "
 GUEST="$top/openstep-qemu-env/guest"
 USERNAME=me
 WITH= PKGDIR= PKGDIR_OK= RELEASE= PUBKEY= ONLY= SKIP= FORCE= CLIPLIVE=no
 RELEASE_URL="${OPENSTEP_RELEASE_URL:-https://github.com/cunderw/openstep-dev/releases/download}"
 
-usage() { sed -n '2,24p' "$0"; }
+usage() { sed -n '2,25p' "$0"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --guest) GUEST=$2; shift 2 ;;
@@ -46,6 +47,7 @@ while [ $# -gt 0 ]; do
     --clipsync-live) CLIPLIVE=yes; shift ;;
     --with-dev) WITH="$WITH dev"; shift ;;
     --with-netsurf) WITH="$WITH netsurf"; shift ;;
+    --with-nexterm) WITH="$WITH nexterm"; shift ;;
     --list) echo "$STEPS"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "provision: unknown argument $1" >&2; usage >&2; exit 64 ;;
@@ -421,6 +423,61 @@ step_netsurf() {
   say "netsurf: /LocalApps/NetSurf.app installed (open it in Workspace Manager)"
 }
 
+# ---------------------------------------------------------------- nexterm (optional: --with-nexterm)
+# Builds NeXTerm.app from the committed app/ and core/ of the openstep-nexterm submodule with the guest
+# gnumake (app.make), as "Without openstep-qemu-env" in its README tells, and installs it in /LocalApps.
+# Resources/BUILD holds the submodule commit. A different commit gives a new build.
+# At run time NeXTerm needs the xterm-256color termcap entry. The dotfiles step adds it, and it runs first.
+NXAPP=/LocalApps/NeXTerm.app
+nexterm_commit() { # the commit of the submodule; fails when the submodule folder is empty
+  [ -f "$top/openstep-nexterm/app/Makefile" ] && git -C "$top/openstep-nexterm" rev-parse HEAD
+}
+step_nexterm() {
+  commit=$(nexterm_commit) || die "nexterm: the openstep-nexterm submodule is missing (git submodule update --init openstep-nexterm)"
+  out=$(g "[ -x $NXAPP/NeXTerm ] && echo NEXTERM-PRESENT; echo STAMP=\`cat $NXAPP/Resources/BUILD 2>/dev/null\`; egrep '^([^:]*\|)?xterm-256color[|:]' /etc/termcap >/dev/null && echo TERMCAP-OK; ps -axc | egrep ' NeXTerm\$' >/dev/null && echo NEXTERM-RUNNING; echo CHECK-OK")
+  need CHECK-OK "$out" || die "nexterm: the guest check failed: $out"
+  stamp=$(echo "$out" | sed -n 's/^STAMP=//p')
+  if need NEXTERM-PRESENT "$out" && [ "$stamp" = "$commit" ] && ! forced nexterm; then
+    say "nexterm: $NXAPP is at $commit (--force nexterm rebuilds it)"; return 0
+  fi
+  need NEXTERM-RUNNING "$out" && die "nexterm: NeXTerm runs in the guest ($TARGET); quit it, then run the step again"
+  need TERMCAP-OK "$out" || say "nexterm: /etc/termcap has no xterm-256color entry; run the dotfiles step, or set the profile TERM to vt100"
+  ensure_gwork
+  say "nexterm: build NeXTerm.app at $commit in the guest (gnumake)${stamp:+, the installed app has build $stamp}"
+  rm -rf "$WORK/nt"; mkdir -p "$WORK/nt/nexterm" || exit 1
+  git -C "$top/openstep-nexterm" -c tar.umask=022 archive --format=tar HEAD app core | tar -xf - -C "$WORK/nt/nexterm" ||
+    die "nexterm: git archive failed"
+  gtar "$WORK/nt" nexterm "$WORK/nexterm.tar" || die "nexterm: tar failed"
+  gput "$WORK/nexterm.tar" "$GWORK/nexterm.tar" || die "nexterm: copy failed"
+  GUEST_TIMEOUT=1800 gscript nexterm >| "$WORK/nexterm.out" <<SH
+umask 022
+B=$GWORK/nexterm
+cd $GWORK && rm -rf \$B && /usr/bin/gnutar xf nexterm.tar && rm -f nexterm.tar || exit 1
+cd \$B/app || exit 1
+gnumake > build.log 2>&1 && [ -x NeXTerm.app/NeXTerm ] || { tail -30 build.log; echo BUILD-FAILED; exit 1; }
+egrep warning build.log
+echo $commit > NeXTerm.app/Resources/BUILD
+# Never replace the app under a running NeXTerm.
+if ps -axc | egrep ' NeXTerm\$' >/dev/null; then echo NEXTERM-RUNNING; exit 1; fi
+if [ ! -d /LocalApps ]; then mkdir /LocalApps; chmod 755 /LocalApps; fi
+# Keep the old app outside /LocalApps, as tools/install.sh of openstep-nexterm does.
+if [ -d $NXAPP ]; then
+  [ -d /private/nexterm-backup ] || mkdir /private/nexterm-backup
+  s=\`date +%Y%m%d-%H%M%S\`
+  mv $NXAPP /private/nexterm-backup/NeXTerm.app.\$s && echo "backup: /private/nexterm-backup/NeXTerm.app.\$s" || exit 1
+fi
+cp -r NeXTerm.app $NXAPP || exit 1
+chmod -R a+rX $NXAPP
+cd / && rm -rf \$B
+[ -x $NXAPP/NeXTerm ] && echo "build: \`cat $NXAPP/Resources/BUILD\`" && echo NEXTERM-OK
+SH
+  out=$(cat "$WORK/nexterm.out")
+  echo "$out" | egrep -v '^NEXTERM-OK$' | sed 's/^/  /'
+  need NEXTERM-RUNNING "$out" && die "nexterm: NeXTerm runs in the guest ($TARGET); quit it, then run the step again"
+  need NEXTERM-OK "$out" || die "nexterm: build or install failed"
+  say "nexterm: $NXAPP installed at $commit (open it in Workspace Manager)"
+}
+
 # ---------------------------------------------------------------- modes
 step_modes() {
   home_dir
@@ -488,6 +545,11 @@ if [ __NETSURF__ = yes ]; then
   ok=no; [ -x /LocalApps/NetSurf.app/NetSurf ] && ok=yes
   r netsurf $ok "/LocalApps/NetSurf.app"
 fi
+if [ __NEXTERM__ = yes ]; then
+  b=`cat /LocalApps/NeXTerm.app/Resources/BUILD 2>/dev/null`
+  ok=no; [ -x /LocalApps/NeXTerm.app/NeXTerm ] && [ "$b" = __NXCOMMIT__ ] && ok=yes
+  r nexterm $ok "/LocalApps/NeXTerm.app, build $b"
+fi
 echo SELFCHECK-DONE
 SH
   out=$(cat "$WORK/selfcheck.out")
@@ -519,10 +581,13 @@ CHECK colour-ls FAIL $(echo "$co" | head -1)"; fi
 
 # The selfcheck heredoc is quoted (no expansion); substitute the values in gscript's input instead.
 gscript_selfcheck_filter() {
-  dev=no; ns=no
+  dev=no; ns=no; nx=no
   { want dev || case " $WITH " in *" dev "*) true ;; *) false ;; esac; } && dev=yes
   { want netsurf || case " $WITH " in *" netsurf "*) true ;; *) false ;; esac; } && ns=yes
-  sed -e "s#__USER__#$USERNAME#g" -e "s#__HOME__#$HOMEDIR#g" -e "s#__DEV__#$dev#g" -e "s#__NETSURF__#$ns#g"
+  { want nexterm || case " $WITH " in *" nexterm "*) true ;; *) false ;; esac; } && nx=yes
+  nxc=$(nexterm_commit) || nxc=no-submodule
+  sed -e "s#__USER__#$USERNAME#g" -e "s#__HOME__#$HOMEDIR#g" -e "s#__DEV__#$dev#g" -e "s#__NETSURF__#$ns#g" \
+      -e "s#__NEXTERM__#$nx#g" -e "s#__NXCOMMIT__#$nxc#g"
 }
 eval "$(declare -f gscript | sed '1s/gscript/gscript_raw/')"
 gscript() { if [ "$1" = selfcheck ]; then gscript_selfcheck_filter | gscript_raw "$@"; else gscript_raw "$@"; fi; }
