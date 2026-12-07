@@ -43,7 +43,7 @@ The parts add these items to an OPENSTEP 4.2 guest. `provision` installs some of
 | SSH key login with your public key. | `openstep-dotfiles/sshd` | `provision`, step `sshd` |
 | GCC 4.2, cctools 806 and GNU make 3.81. | `openstep-pkg` tarballs `gcc42`, `cctools`, `make` | `provision --with-dev`, optional step `dev` |
 | NetSurf 3.12, a development build of the web browser. turbolent made the OPENSTEP port ([netsurf-openstep](https://github.com/turbolent/netsurf-openstep)). | `openstep-dotfiles/apps/install-netsurf.sh` downloads it. | `provision --with-netsurf`, optional step `netsurf` |
-| Wallpaper.app: a picture behind all windows on the desktop. | `openstep-dotfiles/apps/wallpaper` | By hand: see its `README.md` (build in a build VM, copy to `/LocalApps`). |
+| Wallpaper.app: a picture behind all windows on the desktop. | `openstep-dotfiles/apps/wallpaper` | `provision --with-wallpaper`, optional step `wallpaper`. Start at login is by hand (see its `README.md`). |
 | Build scripts for four X11 apps under Cub'X-Window: GIMP 0.54.1, LinCity 1.09, Xconq 7.2.2 and XEphem 3.5.2. | `openstep-dotfiles/apps/x11` | By hand, in a build VM: see its `README.md`. The scripts need the `dev` set and the X11 and Motif libraries of Cub'X-Window. Cub'X-Window is commercial; you supply it. |
 | Archive software that was tested in a build VM: the Xnext X11 server, X11R6.3, Python, Perl, CVS, RCS, class-dump, Doom and others, with sources, sha256 values, licences and results. | `openstep-dotfiles/apps/archive-software.md` | By hand: `openstep-dotfiles/apps/install-archive-software.sh`, from archives that you download. |
 | Emacs wrapper for Emacs for NeXTstep 4.20a1 (GNU Emacs 19.34). The Emacs dump crashes, so the wrapper runs the undumped `temacs`. `emacs -batch` works. The Emacs.app window does not open. | `openstep-dotfiles/apps/emacs-wrapper.sh` | By hand: the opt-in item `emacs` of `install-archive-software.sh`. |
@@ -98,10 +98,11 @@ Other options:
 | `--user NAME` | The desktop user. Default: `me`. |
 | `--pubkey FILE` | The public key for SSH login. Default: `~/.ssh/id_ed25519.pub`, `id_ecdsa.pub` or `id_rsa.pub`. |
 | `--only S1,S2`, `--skip S1,S2` | Run only these steps, or skip them. |
-| `--force S1,S2` | Run these steps also when they look done (`claude`, `clipsync`, `pkgtree`, `netsurf`, `nexterm`). |
+| `--force S1,S2` | Run these steps also when they look done (`claude`, `clipsync`, `pkgtree`, `netsurf`, `nexterm`, `wallpaper`). |
 | `--with-dev` | Also run the optional step `dev`: GCC 4.2, cctools 806 and GNU make 3.81. |
 | `--with-netsurf` | Also run the optional step `netsurf`: the NetSurf web browser in `/LocalApps`. |
 | `--with-nexterm` | Also run the optional step `nexterm`: build NeXTerm.app in the guest and install it in `/LocalApps`. |
+| `--with-wallpaper` | Also run the optional step `wallpaper`: build Wallpaper.app in the guest and install it in `/LocalApps`. |
 | `--clipsync-live` | In a build VM, use the real clipsync token (see the `clipsync` step). |
 | `--list` | List the steps. |
 
@@ -123,8 +124,9 @@ Each step checks the guest first. It does nothing when its work is already done.
 | `claude` | Gets `cli.js` from npm, the dependencies and the guest headers. Bundles `claude.mjs` on the Mac. Builds `nxnode` (compile on the Mac, link in the guest). Compiles `claude.qbc` in the guest. Installs the runtime in `/usr/local/lib/claude`, the launcher `/usr/local/bin/claude`, `rg`, `which` and `sha256sum`. Puts a random seed in `~/.nxnode-seed`. Backs up an old `nxnode` and `claude.qbc`. |
 | `netsurf` (optional) | Runs openstep-dotfiles `apps/install-netsurf.sh`. It downloads turbolent's NetSurf build, checks a pinned SHA-256 value and installs `/LocalApps/NetSurf.app`. |
 | `nexterm` (optional) | Copies `app/` and `core/` of the openstep-nexterm submodule commit into the guest. Builds `NeXTerm.app` there with `gnumake`. Writes the commit to `NeXTerm.app/Resources/BUILD`. Moves an old `/LocalApps/NeXTerm.app` to `/private/nexterm-backup/`, then installs the new app. It does nothing when the installed `BUILD` is the submodule commit. It stops with an error when NeXTerm runs in the guest. NeXTerm needs the `xterm-256color` termcap entry of the `dotfiles` step. The step warns when `/etc/termcap` has no such entry. |
+| `wallpaper` (optional) | Draws `Default.tiff` and the icon with openstep-dotfiles `apps/wallpaper/mkimages.py` on the Mac. Copies them and the committed app sources into the guest. Builds `Wallpaper.app` there with `make`. Writes the git tree id of `apps/wallpaper` to `Wallpaper.app/Resources/BUILD`. Moves an old `/LocalApps/Wallpaper.app` to `/private/wallpaper-backup/`, then installs the new app. It does nothing when the installed `BUILD` is that tree id. It stops with an error when Wallpaper runs in the guest. It does not add the app to the Dock or to "Start up at login". |
 | `modes` | Root has umask 077. Sets mode 755 on `/usr/local/var` and the package database, makes installed package files world-readable, and sets the home directory to 755 (sshd needs it). It does not change `/usr/local/etc`, because it holds the SSH host keys and tokens. |
-| `selfcheck` | Prints PASS or FAIL for each item: bash, colour `ls`, the sshd process, an SSH login from the Mac, `claude --version` as the user, `uname -a`, `neofetch`, clipsync and the modes. With `--with-dev` it also checks `gcc-4.2`, with `--with-netsurf` NetSurf, and with `--with-nexterm` NeXTerm.app and its build stamp. The exit code is 1 if one item fails. |
+| `selfcheck` | Prints PASS or FAIL for each item: bash, colour `ls`, the sshd process, an SSH login from the Mac, `claude --version` as the user, `uname -a`, `neofetch`, clipsync and the modes. With `--with-dev` it also checks `gcc-4.2`, with `--with-netsurf` NetSurf, with `--with-nexterm` NeXTerm.app and its build stamp, and with `--with-wallpaper` Wallpaper.app and its build stamp. The exit code is 1 if one item fails. |
 
 `provision` never copies a private key or a Claude login into the guest. It never runs `claude` as root.
 After `provision`, log in to Claude Code in the guest as the user: `ssh -p 2223 me@127.0.0.1`, then `claude`.
@@ -172,7 +174,7 @@ Do this test in a build VM, not in your main VM.
 
 ## Setup order (by hand)
 
-`provision` does steps 2 to 5 for you. With `--with-nexterm`, it also does step 6.
+`provision` does steps 2 to 5 for you. With `--with-nexterm` and `--with-wallpaper`, it also does steps 6 and 7.
 
 1. **openstep-qemu-env and the VM.** Supply the disk image, QEMU and the drivers. Start the VM with
    `openstep-qemu-env/run-patched.sh`. Install the drivers and the guest agent. See the openstep-qemu-env README.
@@ -185,6 +187,9 @@ Do this test in a build VM, not in your main VM.
 6. **openstep-nexterm.** Do step 4 first: NeXTerm needs its `xterm-256color` termcap entry.
    Build the app in a build VM with `openstep-nexterm/tools/guest-build.sh -vm VM app`.
    Then install it with `openstep-nexterm/tools/install.sh -from VM -to user`. See the openstep-nexterm README.
+7. **Wallpaper.app.** Build it with `openstep-dotfiles/apps/wallpaper/build.sh -vm VM`.
+   Copy `Wallpaper.app` to `/LocalApps` and run `chmod -R a+rX /LocalApps/Wallpaper.app`. See `apps/wallpaper/README.md` in openstep-dotfiles.
+   To start it at login, add it to the Dock by hand ("Start at login" in that README).
 
 ## bootstrap.sh
 

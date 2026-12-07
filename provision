@@ -11,28 +11,29 @@
 #   --pubkey FILE    public key for SSH login (default: ~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub)
 #   --only S1,S2     run only these steps
 #   --skip S1,S2     skip these steps
-#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree, netsurf, nexterm)
+#   --force S1,S2    run these steps also when they look done (claude, clipsync, pkgtree, netsurf, nexterm, wallpaper)
 #   --clipsync-live  in a build VM, use the real clipsync token (see README)
 #   --with-dev       also install the optional development set: gcc42, cctools and make (step "dev")
 #   --with-netsurf   also install the NetSurf web browser in /LocalApps (step "netsurf")
 #   --with-nexterm   also build NeXTerm.app from openstep-nexterm in the guest and install it in /LocalApps (step "nexterm")
+#   --with-wallpaper also build Wallpaper.app from openstep-dotfiles in the guest and install it in /LocalApps (step "wallpaper")
 #   --list           list the steps and stop
 #
-# Steps, in order: check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf nexterm modes selfcheck.
-# The steps dev, netsurf and nexterm are optional: they run only with --with-dev, --with-netsurf, --with-nexterm, or --only.
+# Steps, in order: check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf nexterm wallpaper modes selfcheck.
+# The steps dev, netsurf, nexterm and wallpaper are optional: they run only with their --with option, or --only.
 # Each step checks the guest first and does nothing when its work is already done.
 # The script never copies a private key or a Claude credential into the guest,
 # and it never runs claude as root.
 set -u
 top="$(cd "$(dirname "$0")" && pwd)"
-STEPS="check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf nexterm modes selfcheck"
-OPTIONAL=" dev netsurf nexterm "
+STEPS="check packages dev pkgtree dotfiles tools sshd clipsync claude netsurf nexterm wallpaper modes selfcheck"
+OPTIONAL=" dev netsurf nexterm wallpaper "
 GUEST="$top/openstep-qemu-env/guest"
 USERNAME=me
 WITH= PKGDIR= PKGDIR_OK= RELEASE= PUBKEY= ONLY= SKIP= FORCE= CLIPLIVE=no
 RELEASE_URL="${OPENSTEP_RELEASE_URL:-https://github.com/cunderw/openstep-dev/releases/download}"
 
-usage() { sed -n '2,25p' "$0"; }
+usage() { sed -n '2,26p' "$0"; }
 while [ $# -gt 0 ]; do
   case "$1" in
     --guest) GUEST=$2; shift 2 ;;
@@ -48,6 +49,7 @@ while [ $# -gt 0 ]; do
     --with-dev) WITH="$WITH dev"; shift ;;
     --with-netsurf) WITH="$WITH netsurf"; shift ;;
     --with-nexterm) WITH="$WITH nexterm"; shift ;;
+    --with-wallpaper) WITH="$WITH wallpaper"; shift ;;
     --list) echo "$STEPS"; exit 0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "provision: unknown argument $1" >&2; usage >&2; exit 64 ;;
@@ -86,6 +88,8 @@ gtar() { # gtar DIR NAME OUT: write a GNU-format tar of DIR/NAME (owner root) th
   ( cd "$1" && COPYFILE_DISABLE=1 tar --format gnutar --uid 0 --gid 0 --uname root --gname wheel -cf "$3" "$2" )
 }
 gitexport() { # gitexport REPO DEST: the committed tree of a submodule, files 644 and 755.
+  # An empty submodule folder has no .git; git -C would then archive this repository instead.
+  [ -e "$1/.git" ] || { echo "provision: $1 is not a checked-out submodule (git submodule update --init)" >&2; return 1; }
   rm -rf "$2"; mkdir -p "$2" && git -C "$1" -c tar.umask=022 archive --format=tar HEAD | tar -xf - -C "$2"
 }
 ensure_gwork() {
@@ -211,6 +215,7 @@ step_dev() {
 
 # ---------------------------------------------------------------- pkgtree
 step_pkgtree() {
+  [ -e "$top/openstep-pkg/.git" ] || die "pkgtree: the openstep-pkg submodule is missing (git submodule update --init openstep-pkg)"
   commit=$(git -C "$top/openstep-pkg" rev-parse HEAD) || die "pkgtree: openstep-pkg submodule missing"
   out=$(g "cat /usr/local/openstep-pkg/.provision-commit 2>/dev/null")
   if [ "$out" = "$commit" ] && ! forced pkgtree; then say "pkgtree: /usr/local/openstep-pkg is at $commit"; return 0; fi
@@ -478,6 +483,62 @@ SH
   say "nexterm: $NXAPP installed at $commit (open it in Workspace Manager)"
 }
 
+# ---------------------------------------------------------------- wallpaper (optional: --with-wallpaper)
+# Builds Wallpaper.app from the committed openstep-dotfiles/apps/wallpaper with the guest make, as its README and
+# build.sh do, and installs it in /LocalApps. mkimages.py draws Default.tiff and the icon on the Mac first.
+# Resources/BUILD holds the git tree id of apps/wallpaper, so a dotfiles commit that does not change the app
+# gives no new build. The step does not add the app to the Dock or to "Start up at login".
+WPAPP=/LocalApps/Wallpaper.app
+wallpaper_tree() { # the tree id of apps/wallpaper; fails when the submodule folder is empty
+  [ -e "$top/openstep-dotfiles/.git" ] && git -C "$top/openstep-dotfiles" rev-parse HEAD:apps/wallpaper
+}
+step_wallpaper() {
+  tree=$(wallpaper_tree) || die "wallpaper: the openstep-dotfiles submodule is missing (git submodule update --init openstep-dotfiles)"
+  out=$(g "[ -x $WPAPP/Wallpaper ] && echo WALLPAPER-PRESENT; echo STAMP=\`cat $WPAPP/Resources/BUILD 2>/dev/null\`; ps -axc | egrep ' Wallpaper\$' >/dev/null && echo WALLPAPER-RUNNING; echo CHECK-OK")
+  need CHECK-OK "$out" || die "wallpaper: the guest check failed: $out"
+  stamp=$(echo "$out" | sed -n 's/^STAMP=//p')
+  if need WALLPAPER-PRESENT "$out" && [ "$stamp" = "$tree" ] && ! forced wallpaper; then
+    say "wallpaper: $WPAPP is at tree $tree (--force wallpaper rebuilds it)"; return 0
+  fi
+  need WALLPAPER-RUNNING "$out" && die "wallpaper: Wallpaper runs in the guest ($TARGET); quit it, then run the step again"
+  command -v python3 >/dev/null || die "wallpaper: python3 is missing on the Mac"
+  ensure_gwork
+  say "wallpaper: build Wallpaper.app at tree $tree in the guest (make)${stamp:+, the installed app has build $stamp}"
+  rm -rf "$WORK/wp"; mkdir -p "$WORK/wp/wallpaper" || exit 1
+  git -C "$top/openstep-dotfiles" -c tar.umask=022 archive --format=tar HEAD:apps/wallpaper Wallpaper.m Makefile Info-nextstep.plist |
+    tar -xf - -C "$WORK/wp/wallpaper" || die "wallpaper: git archive failed"
+  python3 "$top/openstep-dotfiles/apps/wallpaper/mkimages.py" "$WORK/wp/wallpaper" >/dev/null || die "wallpaper: mkimages.py failed"
+  gtar "$WORK/wp" wallpaper "$WORK/wallpaper.tar" || die "wallpaper: tar failed"
+  gput "$WORK/wallpaper.tar" "$GWORK/wallpaper.tar" || die "wallpaper: copy failed"
+  GUEST_TIMEOUT=1800 gscript wallpaper >| "$WORK/wallpaper.out" <<SH
+umask 022
+B=$GWORK/wallpaper
+cd $GWORK && rm -rf \$B && /usr/bin/gnutar xf wallpaper.tar && rm -f wallpaper.tar || exit 1
+cd \$B || exit 1
+make > build.log 2>&1 && [ -x Wallpaper.app/Wallpaper ] || { tail -30 build.log; echo BUILD-FAILED; exit 1; }
+egrep warning build.log
+echo $tree > Wallpaper.app/Resources/BUILD
+# Never replace the app under a running Wallpaper.
+if ps -axc | egrep ' Wallpaper\$' >/dev/null; then echo WALLPAPER-RUNNING; exit 1; fi
+if [ ! -d /LocalApps ]; then mkdir /LocalApps; chmod 755 /LocalApps; fi
+# Keep the old app outside /LocalApps, so Workspace shows one app.
+if [ -d $WPAPP ]; then
+  [ -d /private/wallpaper-backup ] || mkdir /private/wallpaper-backup
+  s=$(date +%Y%m%d-%H%M%S)  # the Mac clock: the guest date has no + format
+  mv $WPAPP /private/wallpaper-backup/Wallpaper.app.\$s && echo "backup: /private/wallpaper-backup/Wallpaper.app.\$s" || exit 1
+fi
+cp -r Wallpaper.app $WPAPP || exit 1
+chmod -R a+rX $WPAPP
+cd / && rm -rf \$B
+[ -x $WPAPP/Wallpaper ] && echo "build: \`cat $WPAPP/Resources/BUILD\`" && echo WALLPAPER-OK
+SH
+  out=$(cat "$WORK/wallpaper.out")
+  echo "$out" | egrep -v '^WALLPAPER-OK$' | sed 's/^/  /'
+  need WALLPAPER-RUNNING "$out" && die "wallpaper: Wallpaper runs in the guest ($TARGET); quit it, then run the step again"
+  need WALLPAPER-OK "$out" || die "wallpaper: build or install failed"
+  say "wallpaper: $WPAPP installed at tree $tree (open it in Workspace Manager)"
+}
+
 # ---------------------------------------------------------------- modes
 step_modes() {
   home_dir
@@ -550,6 +611,11 @@ if [ __NEXTERM__ = yes ]; then
   ok=no; [ -x /LocalApps/NeXTerm.app/NeXTerm ] && [ "$b" = __NXCOMMIT__ ] && ok=yes
   r nexterm $ok "/LocalApps/NeXTerm.app, build $b"
 fi
+if [ __WALLPAPER__ = yes ]; then
+  b=`cat /LocalApps/Wallpaper.app/Resources/BUILD 2>/dev/null`
+  ok=no; [ -x /LocalApps/Wallpaper.app/Wallpaper ] && [ "$b" = __WPTREE__ ] && ok=yes
+  r wallpaper $ok "/LocalApps/Wallpaper.app, build $b"
+fi
 echo SELFCHECK-DONE
 SH
   out=$(cat "$WORK/selfcheck.out")
@@ -581,13 +647,15 @@ CHECK colour-ls FAIL $(echo "$co" | head -1)"; fi
 
 # The selfcheck heredoc is quoted (no expansion); substitute the values in gscript's input instead.
 gscript_selfcheck_filter() {
-  dev=no; ns=no; nx=no
+  dev=no; ns=no; nx=no; wp=no
   { want dev || case " $WITH " in *" dev "*) true ;; *) false ;; esac; } && dev=yes
   { want netsurf || case " $WITH " in *" netsurf "*) true ;; *) false ;; esac; } && ns=yes
   { want nexterm || case " $WITH " in *" nexterm "*) true ;; *) false ;; esac; } && nx=yes
+  { want wallpaper || case " $WITH " in *" wallpaper "*) true ;; *) false ;; esac; } && wp=yes
   nxc=$(nexterm_commit) || nxc=no-submodule
+  wpt=$(wallpaper_tree) || wpt=no-submodule
   sed -e "s#__USER__#$USERNAME#g" -e "s#__HOME__#$HOMEDIR#g" -e "s#__DEV__#$dev#g" -e "s#__NETSURF__#$ns#g" \
-      -e "s#__NEXTERM__#$nx#g" -e "s#__NXCOMMIT__#$nxc#g"
+      -e "s#__NEXTERM__#$nx#g" -e "s#__NXCOMMIT__#$nxc#g" -e "s#__WALLPAPER__#$wp#g" -e "s#__WPTREE__#$wpt#g"
 }
 eval "$(declare -f gscript | sed '1s/gscript/gscript_raw/')"
 gscript() { if [ "$1" = selfcheck ]; then gscript_selfcheck_filter | gscript_raw "$@"; else gscript_raw "$@"; fi; }
