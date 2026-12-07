@@ -21,6 +21,7 @@ cd openstep-dev
 | [openstep-claude](https://github.com/cunderw/openstep-claude) | QuickJS host (`nxnode`), Node compatibility layer, `rg.js` and the launcher for Claude Code in the guest. |
 | [openstep-dotfiles](https://github.com/cunderw/openstep-dotfiles) | bash setup and a cron job runner for long guest jobs. |
 | [openstep-clipsync](https://github.com/cunderw/openstep-clipsync) | Shared clipboard between the Mac and the guest. |
+| [openstep-nexterm](https://github.com/cunderw/openstep-nexterm) | NeXTerm.app, an xterm-256color terminal emulator for the guest: themes, tabs, split panes, scrollback with Find and profiles. |
 | [openstep-pkg](https://github.com/cunderw/openstep-pkg) | Package recipes (bash, OpenSSH and others) to build in the guest. Fork of [turbolent/openstep-pkg](https://github.com/turbolent/openstep-pkg). |
 
 The parts are siblings in this repository. Their scripts find each other through `../<part>`.
@@ -182,6 +183,7 @@ These are the planned entries of `.gitmodules`:
 | `openstep-clipsync` | `https://github.com/cunderw/openstep-clipsync.git` |
 | `openstep-dotfiles` | `https://github.com/cunderw/openstep-dotfiles.git` |
 | `openstep-pkg` | `https://github.com/cunderw/openstep-pkg.git` |
+| `openstep-nexterm` | `https://github.com/cunderw/openstep-nexterm.git` |
 
 openstep-claude has its own submodule, `quickjs-ng` (`https://github.com/cunderw/quickjs`, branch `openstep`).
 `git clone --recursive` gets it too.

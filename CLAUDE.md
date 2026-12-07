@@ -8,6 +8,7 @@ The parts are git submodules. This file holds rules and traps. The details are i
 - `openstep-claude/README.md`: nxnode runtime, Node shim, `rg.js`, build and install.
 - `openstep-dotfiles/README.md`: bash setup and the cron job runner.
 - `openstep-clipsync/README.md`: shared clipboard.
+- `openstep-nexterm/README.md`: NeXTerm.app terminal emulator, build and install.
 - `openstep-pkg/`: package recipes (bash, openssh, and others). The guest copy is `/usr/local/openstep-pkg`.
 
 Commands below that start with `./guest` or `vm/` run in `openstep-qemu-env/`.
@@ -90,7 +91,7 @@ Commands below that start with `./guest` or `vm/` run in `openstep-qemu-env/`.
 - Every custom tool, script or program we build goes into a GitHub repo. Work is not done until it is in one.
   Map: runtime, shim, `rg`, `which`, launcher -> `openstep-claude`; toolchain and cross-build -> `openstep-xtools`;
   VM scripts (`run-patched.sh`, `guest`, `vm/`) -> `openstep-qemu-env`; guest dotfiles and job runner -> `openstep-dotfiles`;
-  clipboard sync -> `openstep-clipsync`; package recipe fixes -> the `openstep-pkg` fork.
+  clipboard sync -> `openstep-clipsync`; terminal app -> `openstep-nexterm`; package recipe fixes -> the `openstep-pkg` fork.
   A new tool that fits none of these gets its own `openstep-<name>` repo.
 
 ## Security

@@ -16,3 +16,6 @@
 [submodule "openstep-pkg"]
 	path = openstep-pkg
 	url = https://github.com/cunderw/openstep-pkg.git
+[submodule "openstep-nexterm"]
+	path = openstep-nexterm
+	url = https://github.com/cunderw/openstep-nexterm.git
