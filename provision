@@ -384,7 +384,7 @@ step_claude() {
   rm -f "$WORK/seed"
   gscript claude >| "$WORK/claude.out" <<SH
 umask 022
-L=/usr/local/lib/claude; s=\`date +%Y%m%d-%H%M%S\`
+L=/usr/local/lib/claude; s=$(date +%Y%m%d-%H%M%S)  # the Mac clock: the guest date has no + format
 for d in /usr/local/lib \$L \$L/bin; do [ -d \$d ] || mkdir \$d || exit 1; done
 # Back up the old runtime before the copy.
 # nxbuild links nxnode as $bdir/nxnode/nxnode.
@@ -463,7 +463,7 @@ if [ ! -d /LocalApps ]; then mkdir /LocalApps; chmod 755 /LocalApps; fi
 # Keep the old app outside /LocalApps, as tools/install.sh of openstep-nexterm does.
 if [ -d $NXAPP ]; then
   [ -d /private/nexterm-backup ] || mkdir /private/nexterm-backup
-  s=\`date +%Y%m%d-%H%M%S\`
+  s=$(date +%Y%m%d-%H%M%S)  # the Mac clock: the guest date has no + format
   mv $NXAPP /private/nexterm-backup/NeXTerm.app.\$s && echo "backup: /private/nexterm-backup/NeXTerm.app.\$s" || exit 1
 fi
 cp -r NeXTerm.app $NXAPP || exit 1
