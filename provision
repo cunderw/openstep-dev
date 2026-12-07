@@ -485,9 +485,10 @@ SH
 
 # ---------------------------------------------------------------- wallpaper (optional: --with-wallpaper)
 # Builds Wallpaper.app from the committed openstep-dotfiles/apps/wallpaper with the guest make, as its README and
-# build.sh do, and installs it in /LocalApps. mkimages.py draws Default.tiff and the icon on the Mac first.
-# Resources/BUILD holds the git tree id of apps/wallpaper, so a dotfiles commit that does not change the app
-# gives no new build. The step does not add the app to the Dock or to "Start up at login".
+# build.sh do, and installs it in /LocalApps. mkimages.py of the same commit draws Default.tiff and the icon
+# on the Mac first. Resources/BUILD holds the git tree id of apps/wallpaper: a commit that changes any file
+# under apps/wallpaper gives a new build, and other dotfiles commits do not.
+# The step does not add the app to the Dock or to "Start up at login".
 WPAPP=/LocalApps/Wallpaper.app
 wallpaper_tree() { # the tree id of apps/wallpaper; fails when the submodule folder is empty
   [ -e "$top/openstep-dotfiles/.git" ] && git -C "$top/openstep-dotfiles" rev-parse HEAD:apps/wallpaper
@@ -507,7 +508,9 @@ step_wallpaper() {
   rm -rf "$WORK/wp"; mkdir -p "$WORK/wp/wallpaper" || exit 1
   git -C "$top/openstep-dotfiles" -c tar.umask=022 archive --format=tar HEAD:apps/wallpaper Wallpaper.m Makefile Info-nextstep.plist |
     tar -xf - -C "$WORK/wp/wallpaper" || die "wallpaper: git archive failed"
-  python3 "$top/openstep-dotfiles/apps/wallpaper/mkimages.py" "$WORK/wp/wallpaper" >/dev/null || die "wallpaper: mkimages.py failed"
+  # mkimages.py from the committed tree, so the images match the stamp (it uses the Python standard library only).
+  git -C "$top/openstep-dotfiles" show HEAD:apps/wallpaper/mkimages.py >| "$WORK/mkimages.py" || die "wallpaper: git show mkimages.py failed"
+  python3 -I "$WORK/mkimages.py" "$WORK/wp/wallpaper" >/dev/null || die "wallpaper: mkimages.py failed"
   gtar "$WORK/wp" wallpaper "$WORK/wallpaper.tar" || die "wallpaper: tar failed"
   gput "$WORK/wallpaper.tar" "$GWORK/wallpaper.tar" || die "wallpaper: copy failed"
   GUEST_TIMEOUT=1800 gscript wallpaper >| "$WORK/wallpaper.out" <<SH
